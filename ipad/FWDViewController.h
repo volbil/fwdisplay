@@ -34,6 +34,9 @@
 // Tell the sender whether the app is in portrait or landscape.
 - (void)reportOrientation;
 
+// Whether the Mac is locked or has turned its displays off. The screen is black then.
+@property (nonatomic, assign) BOOL senderAsleep;
+
 // Call when the sender is gone.
 - (void)senderDisconnected;
 

@@ -12,6 +12,10 @@ typedef void (^FWDFrameHandler)(NSData *jpegData, uint32_t frameIndex);
 typedef void (^FWDCursorImageHandler)(CGImageRef image, CGSize size, CGPoint hotspot);
 typedef void (^FWDCursorMoveHandler)(CGPoint position, BOOL visible, uint32_t index);
 
+// Called on a background queue when the Mac is locked or has turned its displays off, and
+// with NO when the first frame after that arrives. A lost connection does not change it.
+typedef void (^FWDSleepHandler)(BOOL asleep);
+
 // Called on a background queue when the client disconnects.
 typedef void (^FWDDisconnectHandler)(void);
 
@@ -20,6 +24,7 @@ typedef void (^FWDDisconnectHandler)(void);
 @property (nonatomic, copy) FWDFrameHandler frameHandler;
 @property (nonatomic, copy) FWDCursorImageHandler cursorImageHandler;
 @property (nonatomic, copy) FWDCursorMoveHandler cursorMoveHandler;
+@property (nonatomic, copy) FWDSleepHandler sleepHandler;
 @property (nonatomic, copy) FWDDisconnectHandler disconnectHandler;
 
 - (instancetype)initWithPort:(uint16_t)port;

@@ -134,7 +134,8 @@ static void *cursor_thread(void *arg) {
         double now = now_sec();
         int lookup = now - looked_up_at >= LOOKUP_SEC;
         if (lookup) {
-            bounds = CGDisplayBounds(s_display);
+            /* No cursor while the display is off */
+            bounds = CGDisplayIsAsleep(s_display) ? CGRectZero : CGDisplayBounds(s_display);
             looked_up_at = now;
         }
 

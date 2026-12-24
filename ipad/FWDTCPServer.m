@@ -16,6 +16,8 @@
 //     [ 4 x 4 bytes: float BE width, height, hotspot x, hotspot y ]
 //     [ 2 x 2 bytes: uint16 BE width and height in pixels ][ pixels: BGRA premultiplied ]
 //   Cursor positions and sizes are fractions of the screen, 0.0–1.0.
+//   type 0x03, the Mac is locked or its displays are off: [ 1 byte: 1 ]
+//     Repeated every second until the next frame.
 //
 // iPad → Sender (touch events):
 //   [ 1 byte: msg type 0x01 ][ 1 byte: phase ][ 4 bytes: float BE x ][ 4 bytes: float BE y ]
@@ -49,6 +51,7 @@ static const uint32_t kMaxFrameSize = 8 * 1024 * 1024;
 static const uint8_t kMsgTypeFrame          = 0x00;
 static const uint8_t kMsgTypeCursorPosition = 0x01;
 static const uint8_t kMsgTypeCursorImage    = 0x02;
+static const uint8_t kMsgTypeAsleep         = 0x03;
 // iPad → Sender
 static const uint8_t kMsgTypeTouch = 0x01;
 static const uint8_t kMsgTypeAck   = 0x02;
@@ -74,6 +77,7 @@ enum {
 
 @implementation FWDTCPServer {
     BOOL _portrait;     // only used on writeQueue
+    BOOL _asleep;       // only used on readQueue
 }
 
 - (instancetype)initWithPort:(uint16_t)port {
@@ -258,6 +262,7 @@ enum {
 
             // 3. Deliver to handler
             if (type == kMsgTypeFrame) {
+                [self setAsleep:NO];
                 frameIndex++;
                 [self sendStage:FWDStageFrameReceived index:frameIndex decodeTime:0 totalTime:0];
                 FWDFrameHandler handler = self.frameHandler;
@@ -268,8 +273,19 @@ enum {
                 [self handleCursorPosition:data];
             } else if (type == kMsgTypeCursorImage) {
                 [self handleCursorImage:data];
+            } else if (type == kMsgTypeAsleep) {
+                [self setAsleep:YES];
             }
         }
+    }
+}
+
+- (void)setAsleep:(BOOL)asleep {
+    if (asleep == _asleep) return;
+    _asleep = asleep;
+    FWDSleepHandler handler = self.sleepHandler;
+    if (handler) {
+        handler(asleep);
     }
 }
 

@@ -66,6 +66,13 @@
         [server sendDisplayedCursor:index totalTime:totalTime];
     };
 
+    self.server.sleepHandler = ^(BOOL asleep) {
+        if (asleep) [decoder reset];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            viewController.senderAsleep = asleep;
+        });
+    };
+
     self.server.disconnectHandler = ^{
         [decoder reset];
         [cursor reset];

@@ -1,5 +1,6 @@
 #import "FWDViewController.h"
 #import "FWDFrameDecoder.h"
+#import "FWDSleepView.h"
 #import "FWDTCPServer.h"
 #import "FWDTouchInput.h"
 #import <QuartzCore/QuartzCore.h>
@@ -7,6 +8,8 @@
 // How long to wait for a frame in the new shape after the iPad was turned
 static const NSTimeInterval kNewShapeTimeout = 1.5;
 static const NSTimeInterval kUncoverDuration = 0.3;
+
+static NSString *const kWaitingText = @"Waiting for connection…";
 
 static BOOL isPortrait(CGSize size) {
     return size.height > size.width;
@@ -35,6 +38,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
 @property (nonatomic, strong) NSTimer *coverTimer;
 // NO if the sender did not change the shape of its frames after the last turn
 @property (nonatomic, assign) BOOL senderTurns;
+@property (nonatomic, strong) FWDSleepView *sleepView;
 @end
 
 @implementation FWDViewController
@@ -60,7 +64,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
 
     // Waiting label
     self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.text = @"Waiting for connection…";
+    self.statusLabel.text = kWaitingText;
     self.statusLabel.textColor = [UIColor colorWithWhite:0.5 alpha:1.0];
     self.statusLabel.font = [UIFont systemFontOfSize:18.0];
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
@@ -84,6 +88,9 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     self.touchInput = [[FWDTouchInput alloc] initWithView:self.view];
     self.touchInput.server = self.server;
     self.touchInput.cursor = self.cursor;
+
+    self.sleepView = [[FWDSleepView alloc] initWithFrame:self.view.bounds];
+    [self.view addSubview:self.sleepView];
 }
 
 - (void)setServer:(FWDTCPServer *)server {
@@ -159,7 +166,13 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
 
 #pragma mark - Touches
 
+// Not while nobody can see what they would click
+- (void)updateTouchInput {
+    self.touchInput.enabled = !self.cover && !self.senderAsleep;
+}
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    [self.sleepView showScreenBriefly];
     [self.touchInput touchesBegan:touches withEvent:event];
 }
 
@@ -259,7 +272,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     }];
     [self.view insertSubview:cover belowSubview:self.spinner];
     self.cover = cover;
-    self.touchInput.enabled = NO;  // nobody can see what they would click
+    [self updateTouchInput];
 }
 
 - (BOOL)videoFitsScreen {
@@ -282,10 +295,19 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     UIView *cover = self.cover;
     if (!cover) return;
     self.cover = nil;
-    self.touchInput.enabled = YES;
+    [self updateTouchInput];
     [UIView animateWithDuration:kUncoverDuration
                      animations:^{ cover.alpha = 0; }
                      completion:^(BOOL finished) { [cover removeFromSuperview]; }];
+}
+
+#pragma mark - Sender
+
+- (void)setSenderAsleep:(BOOL)senderAsleep {
+    _senderAsleep = senderAsleep;
+    self.statusLabel.text = senderAsleep ? @"The Mac is asleep" : kWaitingText;
+    self.sleepView.asleep = senderAsleep;
+    [self updateTouchInput];
 }
 
 - (void)senderDisconnected {

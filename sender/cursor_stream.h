@@ -7,6 +7,7 @@
  * Wire format (sender → iPad). Every message starts with a 4-byte header:
  *   [1 byte: msg type][3 bytes: BE length of the rest]
  *   type 0x00 is a frame, see send_frame() in sender.c
+ *   type 0x03 says that the Mac is locked or asleep, see wait_while_away() there
  *
  * Position, msg type 0x01:
  *   [4 bytes: uint32 BE index][1 byte: visible][4 bytes: float BE x][4 bytes: float BE y]

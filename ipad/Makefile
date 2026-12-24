@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = FWDisplay
 
-FWDisplay_FILES = main.m FWDAppDelegate.m FWDViewController.m FWDTCPServer.m FWDFrameDecoder.m FWDCursor.m FWDTouchInput.m
+FWDisplay_FILES = main.m FWDAppDelegate.m FWDViewController.m FWDTCPServer.m FWDFrameDecoder.m FWDCursor.m FWDTouchInput.m FWDSleepView.m
 FWDisplay_FRAMEWORKS = UIKit CoreGraphics Foundation QuartzCore ImageIO Accelerate
 FWDisplay_CFLAGS = -fobjc-arc
 # Current Xcode tools reject the module maps in the iOS 9.3 SDK

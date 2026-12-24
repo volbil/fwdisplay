@@ -39,6 +39,9 @@
 #define DEFAULT_PORT     8765
 #define DEFAULT_FPS      60
 #define JPEG_QUALITY     85
+/* Half of the color detail, but only sideways. The iPad 2 unpacks this as fast as 4:2:0,
+ * while 4:4:0 and 4:4:4 take it two to four times as long. */
+#define JPEG_SAMPLING    TJSAMP_422
 #define DEFAULT_WIDTH    1024
 #define DEFAULT_HEIGHT   768
 #define DEFAULT_MONITOR  0
@@ -51,6 +54,7 @@
 #define KEEPALIVE_SEC    1.0  /* resend an unchanged screen this often; the iPad
                                * drops the connection after 5 s of silence */
 #define RESIZE_WAIT_SEC  1.0  /* for the first frame after the display was turned */
+#define AWAY_CHECK_SEC   0.2  /* how often to look whether the Mac was locked */
 #define MAX_IN_FLIGHT    2    /* frames sent but not yet received by the iPad:
                                * one on its way and one ready to follow it */
 #endif
@@ -228,6 +232,50 @@ static void orient(int portrait, int *width, int *height) {
     }
 }
 
+/* ---------- lock and sleep ---------- */
+
+#define MSG_TYPE_ASLEEP 0x03  /* see cursor_stream.h for the other ones */
+
+/* Whether nobody is using the Mac: it is locked, or its displays are off */
+static int mac_is_away(void) {
+    /* The virtual display goes off with the other ones */
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(0, NULL, &count) == kCGErrorSuccess && count == 0) return 1;
+
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) return 0;
+    /* Not in the headers. It is missing while the Mac is not locked. */
+    CFTypeRef locked = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+    int result = locked && CFEqual(locked, kCFBooleanTrue);
+    CFRelease(session);
+    return result;
+}
+
+/* Keep the iPad black until the Mac is used again. It lights up with the next frame.
+ * Returns -1 if the connection was lost, or if it is time to quit. */
+static int wait_while_away(mux_socket_t sock) {
+    static const uint8_t msg[] = { MSG_TYPE_ASLEEP, 0, 0, 1, 1 };
+    fprintf(stderr, "[fwdisplay] The Mac is locked or its displays are off, turning the iPad black\n");
+
+    double last_send = 0;
+    while (g_running && mac_is_away()) {
+        if (time_now() - last_send >= KEEPALIVE_SEC) {
+            pthread_mutex_lock(&s_send_lock);
+            int rc = mux_send_all(sock, msg, sizeof(msg));
+            pthread_mutex_unlock(&s_send_lock);
+            if (rc < 0) {
+                fprintf(stderr, "[fwdisplay] Connection lost\n");
+                return -1;
+            }
+            last_send = time_now();
+        }
+        usleep(100000);
+    }
+    if (!g_running) return -1;
+    fprintf(stderr, "[fwdisplay] The Mac is in use again\n");
+    return 0;
+}
+
 /* Index of a display for capture_init(), or -1 */
 static int find_display(CGDirectDisplayID display) {
     CGDirectDisplayID ids[16];
@@ -362,7 +410,7 @@ static int encoder_encode(encoder_t *enc,
                          src, src_w, src_stride, src_h,
                          TJPF_BGRA,
                          &enc->out_buf, &enc->out_size,
-                         TJSAMP_420, enc->quality,
+                         JPEG_SAMPLING, enc->quality,
                          TJFLAG_FASTDCT);
     return rc;
 }
@@ -612,6 +660,16 @@ int main(int argc, char **argv) {
         g_active_sock = sock;
         double connected_at = time_now();
 
+#ifdef __APPLE__
+        /* There is nothing to show yet */
+        if (mac_is_away() && wait_while_away(sock) < 0) {
+            g_active_sock = MUX_INVALID_SOCKET;
+            mux_close(sock);
+            wait_to_reconnect(&backoff);
+            continue;
+        }
+#endif
+
         /* Create virtual display and init capture now that we have a connection */
         int capture_display = 0;
 #ifdef __APPLE__
@@ -692,10 +750,26 @@ int main(int argc, char **argv) {
         double report_time = time_now();
 #ifdef __APPLE__
         double last_send = time_now();
+        double away_checked_at = 0;
 #endif
 
         while (g_running) {
 #ifdef __APPLE__
+            if (time_now() - away_checked_at >= AWAY_CHECK_SEC) {
+                if (mac_is_away()) {
+                    if (wait_while_away(sock) < 0) break;
+                    capture_frame_t old;
+                    capture_grab(&old);  /* skip the one from the locked screen */
+                    last_send = time_now();  /* give the first frame time to arrive */
+                    /* Leave the break out of the statistics */
+                    acks_take_stats();
+                    cursor_stream_take_stats();
+                    report_time = time_now();
+                    reported_count = frame_count;
+                }
+                away_checked_at = time_now();
+            }
+
             if (use_virtual && s_portrait != portrait) {
                 portrait = s_portrait;
                 int old_width = width;
