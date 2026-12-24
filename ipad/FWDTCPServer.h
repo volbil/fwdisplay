@@ -32,6 +32,10 @@ typedef void (^FWDDisconnectHandler)(void);
 // Thread-safe — can be called from any queue.
 - (void)sendTouchWithPhase:(uint8_t)phase x:(float)x y:(float)y;
 
+// Tell the sender how the iPad is held, now and on every new connection.
+// Thread-safe. Does nothing if it has not changed.
+- (void)sendOrientation:(BOOL)portrait;
+
 // Tell the sender that a frame has been displayed. (That it was received is
 // confirmed by the server itself.) totalTime runs from the frame being fully
 // received to it being displayed. Thread-safe.

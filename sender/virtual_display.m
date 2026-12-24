@@ -7,6 +7,7 @@
 #import "virtual_display.h"
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <unistd.h>
 
 /* ---------- Private API declarations ---------- */
 
@@ -38,15 +39,29 @@
 
 /* ---------- Implementation ---------- */
 
+#define RESIZE_TIMEOUT_SEC 3.0  /* it usually takes about half a second */
+
 static CGVirtualDisplay *s_vdisplay = nil;
+
+static BOOL apply_mode(CGVirtualDisplay *vd, unsigned int width, unsigned int height,
+                       int refresh_rate) {
+    CGVirtualDisplayMode *mode =
+        [[CGVirtualDisplayMode alloc] initWithWidth:width height:height refreshRate:refresh_rate];
+
+    CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
+    settings.hiDPI = 0;  /* non-retina, matches iPad 2 */
+    settings.modes = @[mode];
+    return [vd applySettings:settings];
+}
 
 CGDirectDisplayID vdisplay_create(unsigned int width, unsigned int height, int refresh_rate) {
     @autoreleasepool {
         CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
         desc.queue            = dispatch_get_main_queue();
         desc.name             = @"FWDisplay";
-        desc.maxPixelsWide    = width;
-        desc.maxPixelsHigh    = height;
+        /* Leave room for turning it, see vdisplay_resize() */
+        desc.maxPixelsWide    = MAX(width, height);
+        desc.maxPixelsHigh    = MAX(width, height);
         desc.sizeInMillimeters = CGSizeMake(197, 148); /* iPad 2 physical size */
         desc.vendorID         = 0xF0D1;
         desc.productID        = 0x0001;
@@ -58,14 +73,7 @@ CGDirectDisplayID vdisplay_create(unsigned int width, unsigned int height, int r
             return 0;
         }
 
-        CGVirtualDisplayMode *mode =
-            [[CGVirtualDisplayMode alloc] initWithWidth:width height:height refreshRate:refresh_rate];
-
-        CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
-        settings.hiDPI = 0;  /* non-retina, matches iPad 2 */
-        settings.modes = @[mode];
-
-        if (![vd applySettings:settings]) {
+        if (!apply_mode(vd, width, height, refresh_rate)) {
             fprintf(stderr, "[fwdisplay] ERROR: Failed to apply display settings\n");
             return 0;
         }
@@ -74,6 +82,21 @@ CGDirectDisplayID vdisplay_create(unsigned int width, unsigned int height, int r
         s_vdisplay = vd;  /* prevent ARC from releasing */
 
         return did;
+    }
+}
+
+int vdisplay_resize(unsigned int width, unsigned int height, int refresh_rate) {
+    @autoreleasepool {
+        if (!s_vdisplay || !apply_mode(s_vdisplay, width, height, refresh_rate)) return -1;
+
+        /* The change arrives a little later */
+        CGDirectDisplayID did = [s_vdisplay displayID];
+        for (double waited = 0; waited < RESIZE_TIMEOUT_SEC; waited += 0.01) {
+            CGSize size = CGDisplayBounds(did).size;
+            if (size.width == width && size.height == height) return 0;
+            usleep(10000);
+        }
+        return -1;
     }
 }
 

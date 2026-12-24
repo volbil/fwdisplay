@@ -32,6 +32,10 @@
 //   [ 1 byte: msg type 0x03 ][ 1 byte: features ][ 8 bytes: 0 ]
 //   features: bit 0=draws the cursor by itself; without it, it is part of the frames
 //
+// iPad → Sender (after connecting and whenever it changes):
+//   [ 1 byte: msg type 0x04 ][ 1 byte: orientation ][ 8 bytes: 0 ]
+//   orientation: 0=landscape, 1=portrait
+//
 // Both directions use the same full-duplex TCP connection.
 
 enum {
@@ -49,6 +53,7 @@ static const uint8_t kMsgTypeCursorImage    = 0x02;
 static const uint8_t kMsgTypeTouch = 0x01;
 static const uint8_t kMsgTypeAck   = 0x02;
 static const uint8_t kMsgTypeHello = 0x03;
+static const uint8_t kMsgTypeOrientation = 0x04;
 static const uint8_t kFeatureCursor = 0x01;
 
 enum {
@@ -67,7 +72,9 @@ enum {
 @property (nonatomic, strong) dispatch_queue_t writeQueue;
 @end
 
-@implementation FWDTCPServer
+@implementation FWDTCPServer {
+    BOOL _portrait;     // only used on writeQueue
+}
 
 - (instancetype)initWithPort:(uint16_t)port {
     self = [super init];
@@ -186,6 +193,9 @@ enum {
 
         uint8_t hello[kMessageSize] = { kMsgTypeHello, kFeatureCursor };
         [self sendMessage:[NSData dataWithBytes:hello length:sizeof(hello)]];
+        dispatch_async(self.writeQueue, ^{
+            [self sendCurrentOrientation];
+        });
 
         // Read loop runs synchronously on readQueue; blocks until disconnect
         dispatch_sync(self.readQueue, ^{
@@ -314,6 +324,19 @@ static float FWDReadFloat(const uint8_t *p) {
 }
 
 #pragma mark - Sending to the sender
+
+- (void)sendOrientation:(BOOL)portrait {
+    dispatch_async(self.writeQueue, ^{
+        if (portrait == self->_portrait) return;
+        self->_portrait = portrait;
+        [self sendCurrentOrientation];
+    });
+}
+
+- (void)sendCurrentOrientation {
+    uint8_t buf[kMessageSize] = { kMsgTypeOrientation, _portrait ? 1 : 0 };
+    [self sendMessage:[NSData dataWithBytes:buf length:sizeof(buf)]];
+}
 
 - (void)sendTouchWithPhase:(uint8_t)phase x:(float)x y:(float)y {
     // Pack: [type 1B][phase 1B][x 4B float BE][y 4B float BE]

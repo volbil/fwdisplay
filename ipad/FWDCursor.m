@@ -6,6 +6,7 @@
 
     // Only used on _queue
     CALayer *_layer;
+    CGSize _videoSize;          // on the screen
     CGSize _size;
     CGPoint _hotspot;
     CGPoint _position;
@@ -24,6 +25,7 @@
     if (self) {
         _layer = layer;
         _layer.hidden = YES;
+        _videoSize = layer.superlayer.bounds.size;
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _queue = dispatch_queue_create("com.fwdisplay.cursor", attr);
@@ -54,6 +56,14 @@
     });
 }
 
+- (void)updateLayout {
+    CGSize videoSize = _layer.superlayer.bounds.size;
+    dispatch_async(_queue, ^{
+        self->_videoSize = videoSize;
+        [self updateLayerWithImage:nil];
+    });
+}
+
 - (void)reset {
     [self moveTo:CGPointZero visible:NO index:0];
 }
@@ -78,16 +88,16 @@
 
 // image: nil to keep the current one
 - (void)updateLayerWithImage:(id)image {
-    CGSize screen = _layer.superlayer.bounds.size;
+    CGSize video = _videoSize;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (image) _layer.contents = image;
     // Whole points, or the cursor would look blurred
-    _layer.frame = CGRectMake(round(_position.x * screen.width) - round(_hotspot.x * screen.width),
-                              round(_position.y * screen.height) - round(_hotspot.y * screen.height),
-                              round(_size.width * screen.width),
-                              round(_size.height * screen.height));
+    _layer.frame = CGRectMake(round(_position.x * video.width) - round(_hotspot.x * video.width),
+                              round(_position.y * video.height) - round(_hotspot.y * video.height),
+                              round(_size.width * video.width),
+                              round(_size.height * video.height));
     _layer.hidden = !_visible;
     [CATransaction commit];
     // This queue has no run loop to do it

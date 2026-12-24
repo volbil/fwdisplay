@@ -43,9 +43,15 @@ static int               s_frame_ready;
 static double            s_frame_time;   /* when the latest frame arrived */
 static int               s_stopped;      /* 0, or what capture_wait() returns */
 static int               s_draw_cursor;  /* into the frames */
+static int               s_interrupted;  /* see capture_interrupt() */
+static int               s_wanted_width; /* frames of another size are dropped */
+static int               s_wanted_height;
+static int               s_resizing;     /* until the first frame in the new shape */
+static int               s_resize_failed;
 
 /* The fields below are only used by the thread that calls capture_*() */
 static double            s_frame_interval;
+static int               s_fps;
 static double            s_cursor_tick;  /* when the cursor was last checked */
 
 static struct {
@@ -69,6 +75,18 @@ static double now_sec(void) {
 @interface FWDCaptureDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 
+/* Whether the picture of the display fills the frame. While the display changes its
+ * shape, there can be frames with the old one inside the new one. */
+static BOOL fills_frame(CMSampleBufferRef sampleBuffer, size_t width, size_t height) {
+    NSArray *attachments = (__bridge NSArray *)
+        CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    NSDictionary *rect = attachments.firstObject[SCStreamFrameInfoContentRect];
+    CGRect content;
+    if (!rect || !CGRectMakeWithDictionaryRepresentation(
+                     (__bridge CFDictionaryRef)rect, &content)) return YES;
+    return content.size.width > width - 2.0 && content.size.height > height - 2.0;
+}
+
 @implementation FWDCaptureDelegate
 
 - (void)stream:(SCStream *)stream
@@ -88,6 +106,14 @@ static double now_sec(void) {
 
     if (base && w > 0 && h > 0) {
         pthread_mutex_lock(&s_lock);
+
+        if ((int)w != s_wanted_width || (int)h != s_wanted_height ||
+            (s_resizing && !fills_frame(sampleBuffer, w, h))) {
+            pthread_mutex_unlock(&s_lock);
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+            return;
+        }
+        s_resizing = 0;
 
         /* Resize buffers if needed */
         size_t needed = h * w * 4;
@@ -224,10 +250,25 @@ static void draw_cursor(uint8_t *buf, int buf_w, int buf_h) {
 
 /* ---------- Public interface ---------- */
 
+static SCStreamConfiguration *stream_config(int width, int height) {
+    SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+    config.width = width;
+    config.height = height;
+    /* A little less than the time between two refreshes: with exactly that, a
+     * frame that comes slightly early might be skipped */
+    config.minimumFrameInterval = CMTimeMakeWithSeconds(0.85 / s_fps, 1000000);
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.showsCursor = NO;  /* we composite cursor ourselves */
+    config.queueDepth = 3;
+    return config;
+}
+
 static int start_capture(int display_index, int fps) {
     @autoreleasepool {
         s_frame_interval = 1.0 / fps;
+        s_fps = fps;
         s_stopped = 0;
+        s_resizing = 0;
         s_draw_cursor = 1;
 
         /* Find the target display */
@@ -283,10 +324,12 @@ static int start_capture(int display_index, int fps) {
 
         s_pixel_width = (int)targetDisplay.width;
         s_pixel_height = (int)targetDisplay.height;
+        s_wanted_width = s_pixel_width;
+        s_wanted_height = s_pixel_height;
 
         /* Allocate buffers */
         s_buffer_size = (size_t)s_pixel_width * s_pixel_height * 4;
-        s_buffer = (uint8_t *)malloc(s_buffer_size);
+        s_buffer = (uint8_t *)calloc(1, s_buffer_size);  /* black until a frame arrives */
         s_back_buffer = (uint8_t *)malloc(s_buffer_size);
         s_cursor_buf = (uint8_t *)malloc(s_buffer_size);
         s_stride = s_pixel_width * 4;
@@ -296,15 +339,7 @@ static int start_capture(int display_index, int fps) {
         SCContentFilter *filter = [[SCContentFilter alloc]
             initWithDisplay:targetDisplay excludingWindows:@[]];
 
-        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-        config.width = s_pixel_width;
-        config.height = s_pixel_height;
-        /* A little less than the time between two refreshes: with exactly that, a
-         * frame that comes slightly early might be skipped */
-        config.minimumFrameInterval = CMTimeMakeWithSeconds(0.85 / fps, 1000000);
-        config.pixelFormat = kCVPixelFormatType_32BGRA;
-        config.showsCursor = NO;  /* we composite cursor ourselves */
-        config.queueDepth = 3;
+        SCStreamConfiguration *config = stream_config(s_pixel_width, s_pixel_height);
 
         /* Create and start stream */
         s_delegate = [[FWDCaptureDelegate alloc] init];
@@ -356,11 +391,18 @@ int capture_init(int display_index, int fps) {
     return -1;
 }
 
+static void wait_for_signal(double seconds) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)seconds;
+    ts.tv_nsec = (long)((seconds - ts.tv_sec) * 1e9);
+    pthread_cond_timedwait_relative_np(&s_frame_cond, &s_lock, &ts);
+}
+
 int capture_wait(double timeout_sec) {
     double deadline = now_sec() + timeout_sec;
 
     pthread_mutex_lock(&s_lock);
-    while (!s_frame_ready && !s_stopped) {
+    while (!s_frame_ready && !s_stopped && !s_interrupted) {
         double now = now_sec();
         if (now >= deadline) break;
 
@@ -381,13 +423,54 @@ int capture_wait(double timeout_sec) {
             continue;
         }
 
-        double wait = (tick < deadline ? tick : deadline) - now;
-        struct timespec ts;
-        ts.tv_sec = (time_t)wait;
-        ts.tv_nsec = (long)((wait - ts.tv_sec) * 1e9);
-        pthread_cond_timedwait_relative_np(&s_frame_cond, &s_lock, &ts);
+        wait_for_signal((tick < deadline ? tick : deadline) - now);
     }
+    s_interrupted = 0;
     int result = s_stopped ? s_stopped : s_frame_ready;
+    pthread_mutex_unlock(&s_lock);
+    return result;
+}
+
+void capture_interrupt(void) {
+    pthread_mutex_lock(&s_lock);
+    s_interrupted = 1;
+    pthread_cond_signal(&s_frame_cond);
+    pthread_mutex_unlock(&s_lock);
+}
+
+void capture_begin_resize(int width, int height) {
+    @autoreleasepool {
+        pthread_mutex_lock(&s_lock);
+        s_wanted_width = width;
+        s_wanted_height = height;
+        s_resizing = 1;
+        s_resize_failed = 0;
+        s_frame_ready = 0;  /* still in the old shape */
+        SCStream *stream = s_stream;
+        pthread_mutex_unlock(&s_lock);
+
+        /* Don't wait for this: it can go on while the display changes */
+        [stream updateConfiguration:stream_config(width, height)
+                  completionHandler:^(NSError *error) {
+            if (!error) return;
+            pthread_mutex_lock(&s_lock);
+            if (stream == s_stream) {
+                s_resize_failed = 1;
+                pthread_cond_signal(&s_frame_cond);
+            }
+            pthread_mutex_unlock(&s_lock);
+        }];
+    }
+}
+
+int capture_finish_resize(double timeout_sec) {
+    double deadline = now_sec() + timeout_sec;
+
+    pthread_mutex_lock(&s_lock);
+    double now;
+    while (!s_frame_ready && !s_stopped && !s_resize_failed && (now = now_sec()) < deadline)
+        wait_for_signal(deadline - now);
+    int result = s_frame_ready ? 0 : -1;
     pthread_mutex_unlock(&s_lock);
     return result;
 }

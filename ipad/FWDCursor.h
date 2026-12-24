@@ -10,12 +10,12 @@ typedef void (^FWDCursorDisplayedHandler)(uint32_t index, NSTimeInterval totalTi
 // Shows the mouse cursor in a layer on top of the frames, so that moving it does
 // not take a new frame. Works on its own queue, like FWDFrameDecoder. If positions
 // arrive faster than they can be shown, only the newest one is kept.
-// All methods are thread-safe. Positions and sizes are fractions of the screen.
+// All methods are thread-safe. Positions and sizes are fractions of the video.
 @interface FWDCursor : NSObject
 
 @property (nonatomic, copy) FWDCursorDisplayedHandler displayedHandler;
 
-// layer has to be in a superlayer that covers the screen, and must not be the
+// layer has to be in a superlayer that covers the video, and must not be the
 // backing layer of a view: those are main thread only.
 - (instancetype)initWithLayer:(CALayer *)layer;
 
@@ -23,6 +23,9 @@ typedef void (^FWDCursorDisplayedHandler)(uint32_t index, NSTimeInterval totalTi
 - (void)setImage:(CGImageRef)image size:(CGSize)size hotspot:(CGPoint)hotspot;
 
 - (void)moveTo:(CGPoint)position visible:(BOOL)visible index:(uint32_t)index;
+
+// Call after the size of the superlayer has changed.
+- (void)updateLayout;
 
 // Hide the cursor until the next position arrives.
 - (void)reset;

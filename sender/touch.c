@@ -21,6 +21,7 @@
 #define MSG_TYPE_TOUCH  0x01
 #define MSG_TYPE_ACK    0x02
 #define MSG_TYPE_HELLO  0x03
+#define MSG_TYPE_ORIENTATION 0x04
 #define MSG_SIZE        10
 
 #define FEATURE_CURSOR  0x01
@@ -39,6 +40,7 @@ static mux_socket_t s_sock;
 static CGDirectDisplayID s_display;
 static ack_fn s_on_ack;
 static cursor_support_fn s_on_cursor_support;
+static orientation_fn s_on_orientation;
 static int s_mouse_down;
 static CGPoint s_mouse_pos;    /* where the last touch was */
 
@@ -146,6 +148,10 @@ static void *touch_thread(void *arg) {
             if (buf[1] & FEATURE_CURSOR) s_on_cursor_support(s_sock, s_display);
             continue;
         }
+        if (buf[0] == MSG_TYPE_ORIENTATION) {
+            s_on_orientation(buf[1] == 1);
+            continue;
+        }
         if (buf[0] == MSG_TYPE_ACK) {
             s_on_ack(decode_be32(&buf[2]), buf[1],
                      decode_be_time(&buf[6]), decode_be_time(&buf[8]));
@@ -166,11 +172,13 @@ static void *touch_thread(void *arg) {
 }
 
 void touch_start(mux_socket_t sock, CGDirectDisplayID display,
-                 ack_fn on_ack, cursor_support_fn on_cursor_support) {
+                 ack_fn on_ack, cursor_support_fn on_cursor_support,
+                 orientation_fn on_orientation) {
     s_sock = sock;
     s_display = display;
     s_on_ack = on_ack;
     s_on_cursor_support = on_cursor_support;
+    s_on_orientation = on_orientation;
     s_mouse_down = 0;
     s_running = 1;
     pthread_create(&s_thread, NULL, touch_thread, NULL);

@@ -36,6 +36,18 @@ int capture_init(int display_index, int fps);
  * there will be no more frames. */
 int capture_wait(double timeout_sec);
 
+/* Make capture_wait() return early, with 0 if nothing has changed. May be called
+ * from any thread. */
+void capture_interrupt(void);
+
+/* Go on in a new size without starting over, which would take up to a second
+ * longer. Call capture_begin_resize() right before the display changes to that size,
+ * and capture_finish_resize() after. That waits for the first frame that shows the
+ * display in its new shape; older ones are dropped. Returns 0 on success. If it
+ * fails, use capture_cleanup() and capture_init() instead. */
+void capture_begin_resize(int width, int height);
+int capture_finish_resize(double timeout_sec);
+
 /* Whether to draw the cursor into the frames. capture_init() turns it on.
  * May be called from any thread. */
 void capture_draw_cursor(int enabled);

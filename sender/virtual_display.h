@@ -15,6 +15,11 @@
  * The display lives until the process exits (or vdisplay_destroy is called). */
 CGDirectDisplayID vdisplay_create(unsigned int width, unsigned int height, int refresh_rate);
 
+/* Change the resolution of the virtual display, for example to swap width and
+ * height. Neither side may be longer than the longest one at creation. The display
+ * keeps its ID. Returns 0 once the change has taken effect. */
+int vdisplay_resize(unsigned int width, unsigned int height, int refresh_rate);
+
 /* Destroy the virtual display. */
 void vdisplay_destroy(void);
 

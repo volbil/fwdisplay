@@ -26,6 +26,7 @@
     self.viewController.server = self.server;
 
     self.decoder = [[FWDFrameDecoder alloc] initWithLayer:self.viewController.frameLayer];
+    self.viewController.decoder = self.decoder;
     self.cursor = [[FWDCursor alloc] initWithLayer:self.viewController.cursorLayer];
     __weak FWDFrameDecoder *decoder = self.decoder;
     __weak FWDCursor *cursor = self.cursor;
@@ -38,6 +39,18 @@
     self.decoder.displayedHandler = ^(uint32_t frameIndex,
                                       NSTimeInterval decodeTime, NSTimeInterval totalTime) {
         [server sendDisplayedFrame:frameIndex decodeTime:decodeTime totalTime:totalTime];
+    };
+
+    __weak FWDViewController *viewController = self.viewController;
+    self.decoder.sizeHandler = ^(CGSize size) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            viewController.videoSize = size;
+        });
+    };
+
+    self.viewController.layoutHandler = ^{
+        [decoder updateLayout];
+        [cursor updateLayout];
     };
 
     self.server.cursorImageHandler = ^(CGImageRef image, CGSize size, CGPoint hotspot) {
@@ -55,6 +68,9 @@
     self.server.disconnectHandler = ^{
         [decoder reset];
         [cursor reset];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [viewController senderDisconnected];
+        });
     };
 
     [self.server start];
@@ -65,6 +81,7 @@
 
 - (void)applicationDidBecomeActive:(UIApplication *)application {
     [UIApplication sharedApplication].idleTimerDisabled = YES;
+    [self.viewController reportOrientation];
 }
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {

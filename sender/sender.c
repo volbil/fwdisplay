@@ -50,6 +50,7 @@
 #ifdef __APPLE__
 #define KEEPALIVE_SEC    1.0  /* resend an unchanged screen this often; the iPad
                                * drops the connection after 5 s of silence */
+#define RESIZE_WAIT_SEC  1.0  /* for the first frame after the display was turned */
 #define MAX_IN_FLIGHT    2    /* frames sent but not yet received by the iPad:
                                * one on its way and one ready to follow it */
 #endif
@@ -198,9 +199,68 @@ static delay_stats_t acks_take_stats(void) {
 /* ---------- cursor ---------- */
 
 /* The cursor is part of the frames until the iPad says it can draw it by itself */
+static volatile int s_ipad_draws_cursor;
+
 static void on_cursor_support(mux_socket_t sock, CGDirectDisplayID display) {
     cursor_stream_start(sock, &s_send_lock, display);
+    s_ipad_draws_cursor = 1;
     capture_draw_cursor(0);
+}
+
+/* ---------- orientation ---------- */
+
+/* How the iPad is held: 1 = portrait, 0 = landscape, -1 = it has not said yet.
+ * Kept between connections, so that the next one starts out right. */
+static volatile int s_portrait = -1;
+
+static void on_orientation(int portrait) {
+    s_portrait = portrait;
+    capture_interrupt();  /* don't wait for the next frame */
+}
+
+/* Swap width and height if they don't fit the way the iPad is held */
+static void orient(int portrait, int *width, int *height) {
+    if (portrait < 0) return;
+    if (portrait ? *width > *height : *width < *height) {
+        int tmp = *width;
+        *width = *height;
+        *height = tmp;
+    }
+}
+
+/* Index of a display for capture_init(), or -1 */
+static int find_display(CGDirectDisplayID display) {
+    CGDirectDisplayID ids[16];
+    uint32_t count = 0;
+    CGGetActiveDisplayList(16, ids, &count);
+    for (uint32_t i = 0; i < count; i++) {
+        if (ids[i] == display) return (int)i;
+    }
+    return -1;
+}
+
+/* Reshape the virtual display while streaming. The connection and the display
+ * stay. Returns 0 if streaming can go on. */
+static int resize_display(CGDirectDisplayID display, int width, int height, int fps) {
+    double start = time_now();
+    capture_begin_resize(width, height);
+    if (vdisplay_resize(width, height, fps) < 0) {
+        /* The picture will still be complete, just scaled */
+        fprintf(stderr, "[fwdisplay] WARNING: The display did not change to %dx%d\n",
+                width, height);
+    } else if (capture_finish_resize(RESIZE_WAIT_SEC) == 0) {
+        fprintf(stderr, "[fwdisplay] Display changed in %.0f ms\n",
+                (time_now() - start) * 1e3);
+        return 0;
+    }
+    if (capture_wait(0) == CAPTURE_STOPPED_BY_USER) return 0;  /* the caller will see it too */
+
+    fprintf(stderr, "[fwdisplay] Restarting screen capture\n");
+    capture_cleanup();
+    int index = find_display(display);
+    if (index < 0 || capture_init(index, fps) < 0) return -1;
+    if (s_ipad_draws_cursor) capture_draw_cursor(0);  /* capture_init() turned it on */
+    return 0;
 }
 
 #else
@@ -245,6 +305,15 @@ static int encoder_init(encoder_t *enc, int quality, int tw, int th) {
     enc->scale_buf = NULL;
     return 0;
 }
+
+#ifdef __APPLE__
+static void encoder_set_size(encoder_t *enc, int tw, int th) {
+    enc->target_width = tw;
+    enc->target_height = th;
+    free(enc->scale_buf);
+    enc->scale_buf = NULL;
+}
+#endif
 
 /* Simple nearest-neighbor downscale from BGRA src to BGRA dst */
 static void scale_bgra(const uint8_t *src, int sw, int sh, int sstride,
@@ -351,6 +420,7 @@ static void print_usage(const char *prog) {
 #ifdef __APPLE__
         "On macOS, a virtual display is created automatically when connected.\n"
         "Use --no-virtual --monitor N to capture an existing display instead.\n"
+        "Turning the iPad to portrait swaps width and height of the virtual display.\n"
 #endif
 #ifdef _WIN32
         "Prerequisites:\n"
@@ -545,8 +615,12 @@ int main(int argc, char **argv) {
         /* Create virtual display and init capture now that we have a connection */
         int capture_display = 0;
 #ifdef __APPLE__
+        CGDirectDisplayID vdid = 0;
+        int portrait = s_portrait;  /* what the display is set up for */
         if (use_virtual) {
-            CGDirectDisplayID vdid = vdisplay_create(width, height, fps);
+            orient(portrait, &width, &height);
+            encoder_set_size(&enc, width, height);
+            vdid = vdisplay_create(width, height, fps);
             if (vdid == 0) {
                 fprintf(stderr, "[fwdisplay] ERROR: Failed to create virtual display\n");
                 g_active_sock = MUX_INVALID_SOCKET;
@@ -558,17 +632,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[fwdisplay]   %dx%d @ %d Hz\n", width, height, fps);
 
             usleep(1000000); /* give the system a moment to register */
-            uint32_t max_d = 16;
-            CGDirectDisplayID dlist[16];
-            uint32_t dcount = 0;
-            CGGetActiveDisplayList(max_d, dlist, &dcount);
-            capture_display = -1;
-            for (uint32_t i = 0; i < dcount; i++) {
-                if (dlist[i] == vdid) {
-                    capture_display = (int)i;
-                    break;
-                }
-            }
+            capture_display = find_display(vdid);
             if (capture_display < 0) {
                 fprintf(stderr, "[fwdisplay] ERROR: Virtual display not found\n");
                 vdisplay_destroy();
@@ -617,7 +681,8 @@ int main(int argc, char **argv) {
             CGDirectDisplayID display = (uint32_t)capture_display < id_count
                                         ? ids[capture_display] : CGMainDisplayID();
             acks_reset();
-            touch_start(sock, display, on_ack, on_cursor_support);
+            s_ipad_draws_cursor = 0;
+            touch_start(sock, display, on_ack, on_cursor_support, on_orientation);
         }
 #endif
 
@@ -631,15 +696,33 @@ int main(int argc, char **argv) {
 
         while (g_running) {
 #ifdef __APPLE__
+            if (use_virtual && s_portrait != portrait) {
+                portrait = s_portrait;
+                int old_width = width;
+                orient(portrait, &width, &height);
+                if (width != old_width) {
+                    fprintf(stderr, "[fwdisplay] iPad turned to %s, changing the display to %dx%d\n",
+                            portrait ? "portrait" : "landscape", width, height);
+                    encoder_set_size(&enc, width, height);
+                    if (resize_display(vdid, width, height, fps) < 0) {
+                        fprintf(stderr, "[fwdisplay] ERROR: Failed to restart screen capture\n");
+                        break;
+                    }
+                    last_send = time_now();  /* give the first frame time to arrive */
+                }
+            }
+
             /* Send as soon as something changes. Wait for the iPad first, so
              * that what gets captured afterwards is as fresh as possible. */
             double keepalive = last_send + KEEPALIVE_SEC;
             acks_wait_for_room(keepalive);
             int changed = 0;
             while (g_running && (changed = capture_wait(0.1)) == 0 &&
-                   time_now() < keepalive) {
+                   time_now() < keepalive &&
+                   (!use_virtual || s_portrait == portrait)) {
                 /* keep waiting */
             }
+            if (changed == 0 && use_virtual && s_portrait != portrait) continue;
             if (changed == CAPTURE_STOPPED_BY_USER) {
                 fprintf(stderr, "[fwdisplay] Stopped from the menu bar, exiting\n");
                 g_running = 0;
