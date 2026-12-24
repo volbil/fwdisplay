@@ -28,8 +28,6 @@
 /* ---------- State ---------- */
 
 static CGDirectDisplayID s_display_id;
-static CGRect            s_display_bounds;
-static double            s_scale;
 
 static uint8_t          *s_buffer;       /* latest frame (BGRA) */
 static size_t            s_buffer_size;
@@ -43,6 +41,7 @@ static pthread_mutex_t   s_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t    s_frame_cond = PTHREAD_COND_INITIALIZER;
 static int               s_frame_ready;
 static double            s_frame_time;   /* when the latest frame arrived */
+static int               s_stopped;      /* 0, or what capture_wait() returns */
 
 /* The fields below are only used by the thread that calls capture_*() */
 static double            s_frame_interval;
@@ -56,6 +55,7 @@ static struct {
 } s_cursor;              /* cursor to draw on the next frame */
 
 static SCStream         *s_stream;
+static int               s_stream_started;
 static dispatch_queue_t  s_capture_queue;
 
 /* Same clock as time_now() in sender.c */
@@ -65,7 +65,7 @@ static double now_sec(void) {
 
 /* ---------- SCStreamOutput delegate ---------- */
 
-@interface FWDCaptureDelegate : NSObject <SCStreamOutput>
+@interface FWDCaptureDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 
 @implementation FWDCaptureDelegate
@@ -120,25 +120,40 @@ static double now_sec(void) {
     CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
 }
 
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    int by_user = [error.domain isEqualToString:SCStreamErrorDomain] &&
+                  error.code == SCStreamErrorUserStopped;
+
+    pthread_mutex_lock(&s_lock);
+    int current = stream == s_stream;  /* not one that was already replaced */
+    if (current) {
+        s_stopped = by_user ? CAPTURE_STOPPED_BY_USER : CAPTURE_STOPPED;
+        pthread_cond_signal(&s_frame_cond);
+    }
+    pthread_mutex_unlock(&s_lock);
+
+    if (current)
+        fprintf(stderr, "[fwdisplay] Screen capture stopped: %s\n",
+                error.localizedDescription.UTF8String);
+}
+
 @end
 
 static FWDCaptureDelegate *s_delegate;
 
 /* ---------- Cursor ---------- */
 
-static int on_display(double x, double y) {
-    CGRect db = s_display_bounds;
-    return x >= db.origin.x && x < db.origin.x + db.size.width &&
-           y >= db.origin.y && y < db.origin.y + db.size.height;
-}
-
 /* Update s_cursor. Returns 1 if it now looks different on this display. */
 static int cursor_refresh(void) {
     double x, y;
     cursor_info_t ci;
 
+    /* Look this up every time: displays can be rearranged while streaming */
+    CGRect bounds = CGDisplayBounds(s_display_id);
+
     /* Check the position first: the image is not needed on other displays */
-    int visible = cursor_position(&x, &y) == 0 && on_display(x, y) &&
+    int visible = cursor_position(&x, &y) == 0 &&
+                  CGRectContainsPoint(bounds, CGPointMake(x, y)) &&
                   cursor_get(&ci) == 0;
     if (!visible) {
         int changed = s_cursor.visible;
@@ -146,9 +161,11 @@ static int cursor_refresh(void) {
         return changed;
     }
 
-    CGPoint origin = s_display_bounds.origin;
-    int px = (int)((ci.cursor_x - origin.x) * s_scale) - ci.hotspot_x;
-    int py = (int)((ci.cursor_y - origin.y) * s_scale) - ci.hotspot_y;
+    pthread_mutex_lock(&s_lock);
+    double scale = s_pixel_width / bounds.size.width;
+    pthread_mutex_unlock(&s_lock);
+    int px = (int)((ci.cursor_x - bounds.origin.x) * scale) - ci.hotspot_x;
+    int py = (int)((ci.cursor_y - bounds.origin.y) * scale) - ci.hotspot_y;
 
     int same_image = s_cursor.pixels &&
                      s_cursor.width == ci.width && s_cursor.height == ci.height &&
@@ -202,9 +219,10 @@ static void draw_cursor(uint8_t *buf, int buf_w, int buf_h) {
 
 /* ---------- Public interface ---------- */
 
-int capture_init(int display_index, int fps) {
+static int start_capture(int display_index, int fps) {
     @autoreleasepool {
         s_frame_interval = 1.0 / fps;
+        s_stopped = 0;
 
         /* Find the target display */
         uint32_t max_displays = 16;
@@ -219,7 +237,6 @@ int capture_init(int display_index, int fps) {
         }
 
         s_display_id = displays[display_index];
-        s_display_bounds = CGDisplayBounds(s_display_id);
 
         /* Get shareable content synchronously */
         __block SCShareableContent *content = nil;
@@ -260,7 +277,6 @@ int capture_init(int display_index, int fps) {
 
         s_pixel_width = (int)targetDisplay.width;
         s_pixel_height = (int)targetDisplay.height;
-        s_scale = (double)s_pixel_width / s_display_bounds.size.width;
 
         /* Allocate buffers */
         s_buffer_size = (size_t)s_pixel_width * s_pixel_height * 4;
@@ -283,11 +299,13 @@ int capture_init(int display_index, int fps) {
         config.queueDepth = 3;
 
         /* Create and start stream */
-        s_stream = [[SCStream alloc] initWithFilter:filter
-                                      configuration:config
-                                           delegate:nil];
-
         s_delegate = [[FWDCaptureDelegate alloc] init];
+        SCStream *stream = [[SCStream alloc] initWithFilter:filter
+                                              configuration:config
+                                                   delegate:s_delegate];
+        pthread_mutex_lock(&s_lock);
+        s_stream = stream;
+        pthread_mutex_unlock(&s_lock);
         s_capture_queue = dispatch_queue_create("com.fwdisplay.capture",
                                                  DISPATCH_QUEUE_SERIAL);
 
@@ -316,17 +334,25 @@ int capture_init(int display_index, int fps) {
             return -1;
         }
 
-        fprintf(stderr, "[fwdisplay] Capturing display %d: %dx%d (scale %.0fx) via ScreenCaptureKit\n",
-                display_index, s_pixel_width, s_pixel_height, s_scale);
+        s_stream_started = 1;
+
+        fprintf(stderr, "[fwdisplay] Capturing display %d: %dx%d via ScreenCaptureKit\n",
+                display_index, s_pixel_width, s_pixel_height);
         return 0;
     }
+}
+
+int capture_init(int display_index, int fps) {
+    if (start_capture(display_index, fps) == 0) return 0;
+    capture_cleanup();
+    return -1;
 }
 
 int capture_wait(double timeout_sec) {
     double deadline = now_sec() + timeout_sec;
 
     pthread_mutex_lock(&s_lock);
-    while (!s_frame_ready) {
+    while (!s_frame_ready && !s_stopped) {
         double now = now_sec();
         if (now >= deadline) break;
 
@@ -352,9 +378,9 @@ int capture_wait(double timeout_sec) {
         ts.tv_nsec = (long)((wait - ts.tv_sec) * 1e9);
         pthread_cond_timedwait_relative_np(&s_frame_cond, &s_lock, &ts);
     }
-    int ready = s_frame_ready;
+    int result = s_stopped ? s_stopped : s_frame_ready;
     pthread_mutex_unlock(&s_lock);
-    return ready;
+    return result;
 }
 
 int capture_grab(capture_frame_t *frame) {
@@ -395,15 +421,24 @@ int capture_grab(capture_frame_t *frame) {
 
 void capture_cleanup(void) {
     @autoreleasepool {
-        if (s_stream) {
+        pthread_mutex_lock(&s_lock);
+        int running = s_stream_started && !s_stopped;
+        pthread_mutex_unlock(&s_lock);
+        if (running) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             [s_stream stopCaptureWithCompletionHandler:^(NSError *error) {
                 (void)error;
                 dispatch_semaphore_signal(sem);
             }];
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            s_stream = nil;
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
         }
+        pthread_mutex_lock(&s_lock);
+        s_stream = nil;
+        pthread_mutex_unlock(&s_lock);
+        s_stream_started = 0;
+
+        /* Let a frame that is still being copied finish */
+        if (s_capture_queue) dispatch_sync(s_capture_queue, ^{});
         s_delegate = nil;
         s_capture_queue = nil;
 

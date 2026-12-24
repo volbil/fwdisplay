@@ -1,7 +1,7 @@
 /*
  * capture.h -- platform-specific screen capture
  *
- * macOS:   CGDisplayCreateImage (runtime loaded)
+ * macOS:   ScreenCaptureKit
  * Windows: GDI BitBlt
  * Linux:   X11 XShmGetImage
  */
@@ -27,9 +27,13 @@ typedef struct {
 int capture_init(int display_index, int fps);
 
 #ifdef __APPLE__
+#define CAPTURE_STOPPED          (-1)  /* by an error or by the system */
+#define CAPTURE_STOPPED_BY_USER  (-2)  /* "Stop Sharing" in the menu bar */
+
 /* Wait until the screen or the cursor on it has changed since the last
  * capture_grab(), or until timeout_sec has passed.
- * Returns 1 if something changed, 0 on timeout. */
+ * Returns 1 if something changed, 0 on timeout, or one of the values above if
+ * there will be no more frames. */
 int capture_wait(double timeout_sec);
 #endif
 

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
 
 #define MSG_TYPE_TOUCH  0x01
 #define MSG_TYPE_FRAME  0x02
@@ -32,9 +33,10 @@ enum {
 static pthread_t s_thread;
 static volatile int s_running;
 static mux_socket_t s_sock;
-static CGRect s_bounds;
+static CGDirectDisplayID s_display;
 static frame_ack_fn s_on_ack;
 static int s_mouse_down;
+static CGPoint s_mouse_pos;    /* where the last touch was */
 
 static int recv_all(mux_socket_t sock, void *buf, size_t len) {
     char *p = (char *)buf;
@@ -77,10 +79,19 @@ static void post_mouse_event(CGEventType type, CGPoint pos, CGMouseButton button
     }
 }
 
+static void release_mouse(CGPoint pos) {
+    if (!s_mouse_down) return;
+    post_mouse_event(kCGEventLeftMouseUp, pos, kCGMouseButtonLeft);
+    s_mouse_down = 0;
+}
+
 static void handle_touch(uint8_t phase, float nx, float ny) {
+    /* Look this up every time: displays can be rearranged while streaming */
+    CGRect bounds = CGDisplayBounds(s_display);
     CGPoint pos;
-    pos.x = s_bounds.origin.x + nx * s_bounds.size.width;
-    pos.y = s_bounds.origin.y + ny * s_bounds.size.height;
+    pos.x = bounds.origin.x + nx * bounds.size.width;
+    pos.y = bounds.origin.y + ny * bounds.size.height;
+    s_mouse_pos = pos;
 
     switch (phase) {
         case PHASE_BEGAN:
@@ -97,15 +108,8 @@ static void handle_touch(uint8_t phase, float nx, float ny) {
             break;
 
         case PHASE_ENDED:
-            post_mouse_event(kCGEventLeftMouseUp, pos, kCGMouseButtonLeft);
-            s_mouse_down = 0;
-            break;
-
         case PHASE_CANCELLED:
-            if (s_mouse_down) {
-                post_mouse_event(kCGEventLeftMouseUp, pos, kCGMouseButtonLeft);
-                s_mouse_down = 0;
-            }
+            release_mouse(pos);
             break;
 
         case PHASE_RIGHTCLICK: {
@@ -148,12 +152,14 @@ static void *touch_thread(void *arg) {
         handle_touch(phase, x, y);
     }
 
+    /* The connection can end in the middle of a drag */
+    release_mouse(s_mouse_pos);
     return NULL;
 }
 
-void touch_start(mux_socket_t sock, CGRect display_bounds, frame_ack_fn on_ack) {
+void touch_start(mux_socket_t sock, CGDirectDisplayID display, frame_ack_fn on_ack) {
     s_sock = sock;
-    s_bounds = display_bounds;
+    s_display = display;
     s_on_ack = on_ack;
     s_mouse_down = 0;
     s_running = 1;
@@ -162,6 +168,7 @@ void touch_start(mux_socket_t sock, CGRect display_bounds, frame_ack_fn on_ack) 
 
 void touch_stop(void) {
     s_running = 0;
+    shutdown(s_sock, SHUT_RDWR); /* the thread may be waiting in recv() */
     pthread_join(s_thread, NULL);
 }
 

@@ -43,6 +43,9 @@
 #define DEFAULT_MONITOR  0
 
 #define REPORT_SEC       5.0  /* how often to print statistics */
+#define MAX_DEVICES      16   /* iOS devices to look for the app on */
+#define MAX_BACKOFF      5    /* longest wait between reconnects, in seconds */
+#define STABLE_SEC       10.0 /* a connection that lasted this long was fine */
 #ifdef __APPLE__
 #define KEEPALIVE_SEC    1.0  /* resend an unchanged screen this often; the iPad
                                * drops the connection after 5 s of silence */
@@ -290,6 +293,29 @@ static void encoder_cleanup(encoder_t *enc) {
 
 /* ---------- main ---------- */
 
+/* Parse a whole number between min and max. Returns 0 on success. */
+static int parse_number(const char *option, const char *value,
+                        int min, int max, int *out) {
+    char *end = NULL;
+    long n = value ? strtol(value, &end, 10) : 0;
+    if (!value || end == value || *end != '\0' || n < min || n > max) {
+        fprintf(stderr, "%s needs a number from %d to %d\n", option, min, max);
+        return -1;
+    }
+    *out = (int)n;
+    return 0;
+}
+
+/* Wait before connecting again: 1 second at first, longer if it keeps failing */
+static void wait_to_reconnect(int *backoff) {
+    if (!g_running) return;
+    if (*backoff < MAX_BACKOFF) (*backoff)++;
+    fprintf(stderr, "[fwdisplay] Reconnecting in %d second%s...\n",
+            *backoff, *backoff == 1 ? "" : "s");
+    for (int i = 0; i < *backoff && g_running; i++)
+        usleep(1000000);
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [options]\n"
@@ -350,27 +376,36 @@ int main(int argc, char **argv) {
 
     /* Parse arguments */
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--monitor") == 0 && i + 1 < argc)
-            monitor = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc)
-            fps = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc)
-            quality = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc)
-            width = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc)
-            height = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--daemon") == 0 || strcmp(argv[i], "-d") == 0)
+        const char *arg = argv[i];
+        const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+
+        /* Options with a number */
+        int *number = NULL, min = 1, max = 0;
+        if (strcmp(arg, "--monitor") == 0)      { number = &monitor; min = 0; max = 15; }
+        else if (strcmp(arg, "--fps") == 0)     { number = &fps; max = 120; }
+        else if (strcmp(arg, "--quality") == 0) { number = &quality; max = 100; }
+        else if (strcmp(arg, "--width") == 0)   { number = &width; min = 16; max = 4096; }
+        else if (strcmp(arg, "--height") == 0)  { number = &height; min = 16; max = 4096; }
+        if (number) {
+            if (parse_number(arg, value, min, max, number) < 0) return 1;
+            i++;
+            continue;
+        }
+
+        if (strcmp(arg, "--daemon") == 0 || strcmp(arg, "-d") == 0)
             daemonize = 1;
-        else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc)
+        else if (strcmp(arg, "--log") == 0 && value)
             log_path = argv[++i];
 #ifdef __APPLE__
-        else if (strcmp(argv[i], "--no-virtual") == 0)
+        else if (strcmp(arg, "--no-virtual") == 0)
             no_virtual = 1;
 #endif
-        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage(argv[0]);
             return 0;
+        } else {
+            fprintf(stderr, "Unknown or incomplete option: %s (see --help)\n", arg);
+            return 1;
         }
     }
 
@@ -440,9 +475,13 @@ int main(int argc, char **argv) {
     double frame_interval = 1.0 / fps;
 #endif
 
+    int backoff = 0;           /* see wait_to_reconnect() */
+    int waiting_reported = 0;  /* don't repeat it on every attempt */
+
     /* Outer reconnect loop */
     while (g_running) {
-        fprintf(stderr, "[fwdisplay] Waiting for iOS device on USB...\n");
+        if (!waiting_reported)
+            fprintf(stderr, "[fwdisplay] Waiting for iOS device on USB...\n");
 
         /* Connect to usbmuxd and wait for device */
         mux_socket_t listen_sock = mux_connect_daemon();
@@ -459,27 +498,35 @@ int main(int argc, char **argv) {
         }
 
         g_active_sock = listen_sock;
-        int device_id = mux_wait_for_device(listen_sock);
+        int devices[MAX_DEVICES];
+        int device_count = mux_wait_for_devices(listen_sock, devices, MAX_DEVICES);
         g_active_sock = MUX_INVALID_SOCKET;
         mux_close(listen_sock);
 
-        if (device_id < 0) {
+        if (!g_running) break;
+        if (device_count < 0) {
             fprintf(stderr, "[fwdisplay] ERROR: Device discovery failed\n");
             usleep(2000000);
             continue;
         }
-        fprintf(stderr, "[fwdisplay] Device found (ID: %d)\n", device_id);
 
-        /* Connect to iPad app */
-        fprintf(stderr, "[fwdisplay] Connecting to device port %d...\n", DEFAULT_PORT);
-        mux_socket_t sock = mux_connect_device(listen_sock, device_id, DEFAULT_PORT);
+        /* Connect to the iPad app, on whichever device it is running */
+        mux_socket_t sock = MUX_INVALID_SOCKET;
+        for (int i = 0; i < device_count && sock == MUX_INVALID_SOCKET; i++)
+            sock = mux_connect_device(devices[i], DEFAULT_PORT);
         if (sock == MUX_INVALID_SOCKET) {
-            fprintf(stderr, "[fwdisplay] Is the FWDisplay app running on the iPad?\n");
+            if (!waiting_reported) {
+                fprintf(stderr, "[fwdisplay] FWDisplay is not open on any of %d connected "
+                                "device(s), will keep trying\n", device_count);
+                waiting_reported = 1;
+            }
             usleep(2000000);
             continue;
         }
+        waiting_reported = 0;
         fprintf(stderr, "[fwdisplay] Connected!\n");
         g_active_sock = sock;
+        double connected_at = time_now();
 
         /* Create virtual display and init capture now that we have a connection */
         int capture_display = 0;
@@ -488,8 +535,9 @@ int main(int argc, char **argv) {
             CGDirectDisplayID vdid = vdisplay_create(width, height, fps);
             if (vdid == 0) {
                 fprintf(stderr, "[fwdisplay] ERROR: Failed to create virtual display\n");
+                g_active_sock = MUX_INVALID_SOCKET;
                 mux_close(sock);
-                usleep(2000000);
+                wait_to_reconnect(&backoff);
                 continue;
             }
             fprintf(stderr, "[fwdisplay] Virtual display created (ID: %u)\n", vdid);
@@ -510,8 +558,9 @@ int main(int argc, char **argv) {
             if (capture_display < 0) {
                 fprintf(stderr, "[fwdisplay] ERROR: Virtual display not found\n");
                 vdisplay_destroy();
+                g_active_sock = MUX_INVALID_SOCKET;
                 mux_close(sock);
-                usleep(2000000);
+                wait_to_reconnect(&backoff);
                 continue;
             }
         } else {
@@ -537,8 +586,9 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
             if (use_virtual) vdisplay_destroy();
 #endif
+            g_active_sock = MUX_INVALID_SOCKET;
             mux_close(sock);
-            usleep(2000000);
+            wait_to_reconnect(&backoff);
             continue;
         }
 
@@ -547,18 +597,13 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
         /* Start touch input reader thread */
         {
-            CGRect touch_bounds;
-            uint32_t max_d2 = 16;
-            CGDirectDisplayID dlist2[16];
-            uint32_t dcount2 = 0;
-            CGGetActiveDisplayList(max_d2, dlist2, &dcount2);
-            if (capture_display >= 0 && (uint32_t)capture_display < dcount2) {
-                touch_bounds = CGDisplayBounds(dlist2[capture_display]);
-            } else {
-                touch_bounds = CGRectMake(0, 0, width, height);
-            }
+            CGDirectDisplayID ids[16];
+            uint32_t id_count = 0;
+            CGGetActiveDisplayList(16, ids, &id_count);
+            CGDirectDisplayID display = (uint32_t)capture_display < id_count
+                                        ? ids[capture_display] : CGMainDisplayID();
             acks_reset();
-            touch_start(sock, touch_bounds, on_frame_ack);
+            touch_start(sock, display, on_frame_ack);
         }
 #endif
 
@@ -569,7 +614,6 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
         double last_send = time_now();
 #endif
-        int backoff = 0;
 
         while (g_running) {
 #ifdef __APPLE__
@@ -577,10 +621,16 @@ int main(int argc, char **argv) {
              * that what gets captured afterwards is as fresh as possible. */
             double keepalive = last_send + KEEPALIVE_SEC;
             acks_wait_for_room(keepalive);
-            while (g_running && !capture_wait(0.1) && time_now() < keepalive) {
+            int changed = 0;
+            while (g_running && (changed = capture_wait(0.1)) == 0 &&
+                   time_now() < keepalive) {
                 /* keep waiting */
             }
-            if (!g_running) break;
+            if (changed == CAPTURE_STOPPED_BY_USER) {
+                fprintf(stderr, "[fwdisplay] Stopped from the menu bar, exiting\n");
+                g_running = 0;
+            }
+            if (!g_running || changed < 0) break;
 #else
             double t0 = time_now();
             discard_input(sock);
@@ -597,7 +647,8 @@ int main(int argc, char **argv) {
             /* Encode to JPEG */
             if (encoder_encode(&enc, frame.pixels, frame.width, frame.height,
                                frame.stride) < 0) {
-                fprintf(stderr, "[fwdisplay] JPEG encode failed\n");
+                fprintf(stderr, "[fwdisplay] JPEG encode failed, retrying...\n");
+                usleep(100000);
                 continue;
             }
 
@@ -642,8 +693,6 @@ int main(int argc, char **argv) {
                 /* spin */
             }
 #endif
-
-            backoff = 0;
         }
 
         g_active_sock = MUX_INVALID_SOCKET;
@@ -659,13 +708,8 @@ int main(int argc, char **argv) {
         }
 #endif
 
-        if (g_running) {
-            /* Reconnect with backoff */
-            backoff = backoff < 5 ? backoff + 1 : 5;
-            fprintf(stderr, "[fwdisplay] Reconnecting in %d seconds...\n", backoff);
-            for (int i = 0; i < backoff && g_running; i++)
-                usleep(1000000);
-        }
+        if (time_now() - connected_at >= STABLE_SEC) backoff = 0;
+        wait_to_reconnect(&backoff);
     }
 
     fprintf(stderr, "\n[fwdisplay] Shutting down.\n");

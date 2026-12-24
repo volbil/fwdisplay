@@ -66,7 +66,7 @@ enum {
 - (void)start {
     self.running = YES;
     dispatch_async(self.acceptQueue, ^{
-        [self runAcceptLoop];
+        [self runServer];
     });
 }
 
@@ -80,11 +80,28 @@ enum {
 
 #pragma mark - Accept loop
 
-- (void)runAcceptLoop {
+- (void)runServer {
+    while (self.running) {
+        self.listenFd = [self openListener];
+        if (self.listenFd >= 0) {
+            [self acceptClientsOnListener:self.listenFd];
+        }
+        if (self.listenFd >= 0) {
+            close(self.listenFd);
+            self.listenFd = -1;
+        }
+        // iOS takes the socket away while the app is suspended, and accept()
+        // fails once it is back. Start over with a new one.
+        if (self.running) sleep(1);
+    }
+}
+
+// Returns a listening socket, or -1
+- (int)openListener {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         NSLog(@"[FWDisplay] socket() failed: %s", strerror(errno));
-        return;
+        return -1;
     }
 
     int yes = 1;
@@ -93,24 +110,28 @@ enum {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    // USB connections arrive from the iPad itself; don't accept any from Wi-Fi
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port        = htons(self.port);
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         NSLog(@"[FWDisplay] bind() failed: %s", strerror(errno));
         close(fd);
-        return;
+        return -1;
     }
 
     if (listen(fd, 1) < 0) {
         NSLog(@"[FWDisplay] listen() failed: %s", strerror(errno));
         close(fd);
-        return;
+        return -1;
     }
 
-    self.listenFd = fd;
     NSLog(@"[FWDisplay] Listening on port %d", self.port);
+    return fd;
+}
 
+// Serves one client after another until accept() fails
+- (void)acceptClientsOnListener:(int)fd {
     while (self.running) {
         struct sockaddr_in clientAddr;
         socklen_t clientLen = sizeof(clientAddr);
@@ -140,7 +161,12 @@ enum {
             [self runReadLoopOnSocket:cfd];
         });
 
-        self.clientFd = -1;
+        // Interrupt a send that is still waiting, then let the write queue
+        // finish so that nothing meant for this client goes to the next one
+        shutdown(cfd, SHUT_RDWR);
+        dispatch_sync(self.writeQueue, ^{
+            self.clientFd = -1;
+        });
         close(cfd);
         NSLog(@"[FWDisplay] Client disconnected, waiting for next connection");
 
@@ -150,9 +176,6 @@ enum {
             dh();
         }
     }
-
-    close(fd);
-    self.listenFd = -1;
 }
 
 #pragma mark - Read loop

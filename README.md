@@ -129,7 +129,7 @@ fwdisplay/
 │   ├── sender.c          # Головний цикл, JPEG кодування, потокова передача
 │   ├── usbmux.c/h        # Клієнт протоколу usbmuxd
 │   ├── capture.h          # Платформо-незалежний інтерфейс захоплення
-│   ├── capture_mac.c      # macOS: захоплення через CoreGraphics
+│   ├── capture_mac.m      # macOS: захоплення через ScreenCaptureKit
 │   ├── capture_win.c      # Windows: захоплення через GDI + виявлення віртуального дисплея
 │   ├── capture_linux.c    # Linux: захоплення через X11/XShm
 │   ├── virtual_display.m  # macOS: віртуальний дисплей через приватний API
@@ -138,8 +138,8 @@ fwdisplay/
 │   └── Makefile
 ├── ipad/                 # Додаток-приймач для iPad (Theos/Objective-C)
 │   ├── FWDAppDelegate.m   # Життєвий цикл додатку
-│   ├── FWDFrameDecoder.m  # Декодування у фоні, пропуск застарілих кадрів
-│   ├── FWDViewController.m # Відображення + ввід дотиком
+│   ├── FWDFrameDecoder.m  # Декодування і показ у фоні, пропуск застарілих кадрів
+│   ├── FWDViewController.m # Екран + ввід дотиком
 │   ├── FWDTCPServer.m     # TCP сервер, зчитування кадрів
 │   └── Makefile
 ├── build-macos.sh

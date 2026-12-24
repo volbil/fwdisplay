@@ -7,7 +7,7 @@
  *
  * Wire format (iPad → sender):
  *   [1 byte: msg type 0x01][1 byte: phase][4 bytes: float BE x][4 bytes: float BE y]
- *   phase: 0=began, 1=moved, 2=ended, 3=cancelled
+ *   phase: 0=began, 1=moved, 2=ended, 3=cancelled, 4=right click
  *   x, y: normalized 0.0–1.0
  *
  *   [1 byte: msg type 0x02][1 byte: stage][4 bytes: uint32 BE frame index]
@@ -30,11 +30,11 @@ typedef void (*frame_ack_fn)(uint32_t index, int displayed,
                              double decode_sec, double ipad_sec);
 
 /* Start the touch reader thread.
- * display_bounds: the screen region being captured (for coordinate mapping).
+ * display: the display being captured (for coordinate mapping).
  * sock: the TCP socket (shared with frame sender — reads are safe alongside writes). */
-void touch_start(mux_socket_t sock, CGRect display_bounds, frame_ack_fn on_ack);
+void touch_start(mux_socket_t sock, CGDirectDisplayID display, frame_ack_fn on_ack);
 
-/* Stop the touch reader thread. */
+/* Stop the touch reader thread. Shuts the connection down in both directions. */
 void touch_stop(void);
 
 #endif /* TOUCH_H */

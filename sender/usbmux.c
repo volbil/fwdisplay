@@ -17,6 +17,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <unistd.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <netinet/in.h>
@@ -152,6 +153,23 @@ static int xml_get_int(const char *xml, const char *key) {
     return atoi(buf);
 }
 
+/* Does this Attached message describe a device on USB? usbmuxd also lists devices
+ * that are paired over Wi-Fi, where our app does not accept connections. */
+static int is_usb_device(const char *xml) {
+    char type[32];
+    if (xml_get_value(xml, "ConnectionType", type, sizeof(type)) < 0)
+        return 1; /* old usbmuxd: USB only */
+    return strcmp(type, "USB") == 0;
+}
+
+static int readable_within(mux_socket_t sock, int ms) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(sock, &set);
+    struct timeval tv = { 0, ms * 1000 };
+    return select((int)sock + 1, &set, NULL, NULL, &tv) > 0;
+}
+
 /* ---------- public API ---------- */
 
 mux_socket_t mux_connect_daemon(void) {
@@ -190,7 +208,7 @@ mux_socket_t mux_connect_daemon(void) {
 #endif
 }
 
-int mux_wait_for_device(mux_socket_t sock) {
+int mux_wait_for_devices(mux_socket_t sock, int *ids, int max_ids) {
     /* Send Listen request */
     const char *listen_xml =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -212,24 +230,23 @@ int mux_wait_for_device(mux_socket_t sock) {
     free(xml);
     if (result != 0) return -1;
 
-    /* Wait for Attached notification */
-    while (1) {
+    /* Wait for an Attached notification. Devices that are already connected are
+     * announced one right after another, so collect those that follow. */
+    int count = 0;
+    while (count == 0 || (count < max_ids && readable_within(sock, 200))) {
         xml = NULL;
         if (mux_recv_plist(sock, &xml) < 0) return -1;
 
-        if (xml_has_message_type(xml, "Attached")) {
+        if (xml_has_message_type(xml, "Attached") && is_usb_device(xml)) {
             int dev_id = xml_get_int(xml, "DeviceID");
-            free(xml);
-            if (dev_id >= 0) return dev_id;
-        } else {
-            free(xml);
+            if (dev_id >= 0) ids[count++] = dev_id;
         }
+        free(xml);
     }
+    return count;
 }
 
-mux_socket_t mux_connect_device(mux_socket_t sock, int device_id, uint16_t port) {
-    (void)sock; /* unused — we open a fresh connection */
-
+mux_socket_t mux_connect_device(int device_id, uint16_t port) {
     /* usbmuxd expects the port in network byte order stored as an integer */
     uint16_t nport = htons(port);
 
@@ -268,7 +285,6 @@ mux_socket_t mux_connect_device(mux_socket_t sock, int device_id, uint16_t port)
     free(resp);
 
     if (result != 0) {
-        fprintf(stderr, "[fwdisplay] Connect refused (code %d)\n", result);
         mux_close(csock);
         return MUX_INVALID_SOCKET;
     }

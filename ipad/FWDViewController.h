@@ -7,8 +7,10 @@
 // Weak reference to the server for sending touch events
 @property (nonatomic, weak) FWDTCPServer *server;
 
-- (void)displayImage:(UIImage *)image;
-- (void)showWaitingStatus;
+// Full-screen layer for the received frames. It covers the waiting label, which
+// shows whenever the layer is empty. May be updated from any thread.
+@property (nonatomic, strong, readonly) CALayer *frameLayer;
+
 - (void)showLoadingIndicator;
 - (void)hideLoadingIndicator;
 

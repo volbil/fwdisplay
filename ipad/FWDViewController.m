@@ -1,5 +1,6 @@
 #import "FWDViewController.h"
 #import "FWDTCPServer.h"
+#import <QuartzCore/QuartzCore.h>
 
 // Touch phases matching the wire protocol
 enum {
@@ -11,26 +12,27 @@ enum {
 };
 
 @interface FWDViewController ()
-@property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) NSTimer *spinnerTimer;
+// The finger that is holding the mouse button down, if any
+@property (nonatomic, strong) UITouch *activeTouch;
 @end
 
 @implementation FWDViewController
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _frameLayer = [CALayer layer];
+    }
+    return self;
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
     self.view.multipleTouchEnabled = YES;
-
-    // Full-screen image view
-    self.imageView = [[UIImageView alloc] initWithFrame:self.view.bounds];
-    self.imageView.contentMode = UIViewContentModeScaleToFill;
-    self.imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.imageView.backgroundColor = [UIColor blackColor];
-    self.imageView.userInteractionEnabled = NO;
-    [self.view addSubview:self.imageView];
 
     // Waiting label
     self.statusLabel = [[UILabel alloc] init];
@@ -41,6 +43,8 @@ enum {
     self.statusLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.statusLabel.frame = self.view.bounds;
     [self.view addSubview:self.statusLabel];
+
+    [self.view.layer addSublayer:self.frameLayer];
 
     // Loading spinner (shown during frame drops)
     self.spinner = [[UIActivityIndicatorView alloc]
@@ -61,20 +65,12 @@ enum {
     [self.view addGestureRecognizer:twoFingerTap];
 }
 
-- (void)displayImage:(UIImage *)image {
-    if (self.statusLabel.superview) {
-        [self.statusLabel removeFromSuperview];
-    }
-    self.imageView.image = image;
-}
-
-- (void)showWaitingStatus {
-    self.imageView.image = nil;
-    [self hideLoadingIndicator];
-    if (!self.statusLabel.superview) {
-        self.statusLabel.frame = self.view.bounds;
-        [self.view addSubview:self.statusLabel];
-    }
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.frameLayer.frame = self.view.bounds;
+    [CATransaction commit];
 }
 
 - (void)showLoadingIndicator {
@@ -118,9 +114,8 @@ enum {
 
 #pragma mark - Single-finger touch handling
 
-- (void)sendTouchForPhase:(uint8_t)phase touches:(NSSet *)touches {
-    UITouch *touch = [touches anyObject];
-    CGPoint loc = [touch locationInView:self.view];
+- (void)sendActiveTouchForPhase:(uint8_t)phase {
+    CGPoint loc = [self.activeTouch locationInView:self.view];
     CGSize size = self.view.bounds.size;
 
     float nx = (float)(loc.x / size.width);
@@ -135,29 +130,36 @@ enum {
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
-    // Only send single-finger touches
-    if ([[event allTouches] count] == 1) {
-        [self sendTouchForPhase:FWDTouchPhaseBegan touches:touches];
+    // Only a finger that lands on its own controls the mouse
+    if (!self.activeTouch && [[event allTouches] count] == 1) {
+        self.activeTouch = [touches anyObject];
+        [self sendActiveTouchForPhase:FWDTouchPhaseBegan];
     }
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesMoved:touches withEvent:event];
-    if ([[event allTouches] count] == 1) {
-        [self sendTouchForPhase:FWDTouchPhaseMoved touches:touches];
+    // Hold still while other fingers are down
+    if (self.activeTouch && [touches containsObject:self.activeTouch] && [[event allTouches] count] == 1) {
+        [self sendActiveTouchForPhase:FWDTouchPhaseMoved];
     }
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesEnded:touches withEvent:event];
-    if ([[event allTouches] count] == 1) {
-        [self sendTouchForPhase:FWDTouchPhaseEnded touches:touches];
+    // Always release the button, no matter how many fingers are down by now
+    if (self.activeTouch && [touches containsObject:self.activeTouch]) {
+        [self sendActiveTouchForPhase:FWDTouchPhaseEnded];
+        self.activeTouch = nil;
     }
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesCancelled:touches withEvent:event];
-    [self sendTouchForPhase:FWDTouchPhaseCancelled touches:touches];
+    if (self.activeTouch && [touches containsObject:self.activeTouch]) {
+        [self sendActiveTouchForPhase:FWDTouchPhaseCancelled];
+        self.activeTouch = nil;
+    }
 }
 
 #pragma mark - Orientation

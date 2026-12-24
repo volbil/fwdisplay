@@ -9,18 +9,16 @@
 #import <CoreGraphics/CoreGraphics.h>
 
 int cursor_position(double *x, double *y) {
-    @autoreleasepool {
-        /* Get cursor position (global screen coords, origin bottom-left) */
-        NSPoint mouse_loc = [NSEvent mouseLocation];
-
-        /* Convert to top-left origin for CoreGraphics coordinate space */
-        NSScreen *mainScreen = [NSScreen screens].firstObject;
-        if (!mainScreen) return -1;
-
-        *x = mouse_loc.x;
-        *y = mainScreen.frame.size.height - mouse_loc.y;
-        return 0;
-    }
+    /* Global coordinates with the origin at the top left. NSEvent's have it at the
+     * bottom left, and converting them needs NSScreen, which does not notice
+     * display changes in a process without a run loop. */
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return -1;
+    CGPoint pos = CGEventGetLocation(ev);
+    CFRelease(ev);
+    *x = pos.x;
+    *y = pos.y;
+    return 0;
 }
 
 int cursor_get(cursor_info_t *info) {

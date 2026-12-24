@@ -2,7 +2,6 @@
 #import "FWDViewController.h"
 #import "FWDTCPServer.h"
 #import "FWDFrameDecoder.h"
-#import <QuartzCore/QuartzCore.h>
 
 @interface FWDAppDelegate ()
 @property (nonatomic, strong) FWDFrameDecoder *decoder;
@@ -24,9 +23,7 @@
     self.server = [[FWDTCPServer alloc] initWithPort:8765];
     self.viewController.server = self.server;
 
-    __weak FWDViewController *vc = self.viewController;
-
-    self.decoder = [[FWDFrameDecoder alloc] init];
+    self.decoder = [[FWDFrameDecoder alloc] initWithLayer:self.viewController.frameLayer];
     __weak FWDFrameDecoder *decoder = self.decoder;
     __weak FWDTCPServer *server = self.server;
 
@@ -34,25 +31,13 @@
         [decoder submitFrame:jpegData index:frameIndex];
     };
 
-    self.decoder.displayHandler = ^(CGImageRef image, uint32_t frameIndex,
-                                    NSTimeInterval receivedAt, NSTimeInterval decodeTime) {
-        if (!image) return;
-
-        [vc displayImage:[UIImage imageWithCGImage:image]];
-        [vc hideLoadingIndicator];
-        // Hand the frame to the render server now, so "displayed" means it will
-        // be on screen at the next refresh
-        [CATransaction flush];
-        [server sendDisplayedFrame:frameIndex
-                        decodeTime:decodeTime
-                         totalTime:CACurrentMediaTime() - receivedAt];
+    self.decoder.displayedHandler = ^(uint32_t frameIndex,
+                                      NSTimeInterval decodeTime, NSTimeInterval totalTime) {
+        [server sendDisplayedFrame:frameIndex decodeTime:decodeTime totalTime:totalTime];
     };
 
     self.server.disconnectHandler = ^{
         [decoder reset];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [vc showWaitingStatus];
-        });
     };
 
     [self.server start];

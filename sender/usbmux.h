@@ -25,13 +25,14 @@ typedef int mux_socket_t;
 /* Connect to the usbmuxd daemon. Returns socket or MUX_INVALID_SOCKET. */
 mux_socket_t mux_connect_daemon(void);
 
-/* Wait for an iOS device to appear on USB. Returns device ID or -1. */
-int mux_wait_for_device(mux_socket_t sock);
+/* Wait until at least one iOS device is connected over USB. Stores the IDs of all
+ * of them (at most max_ids) and returns how many there are, or -1. */
+int mux_wait_for_devices(mux_socket_t sock, int *ids, int max_ids);
 
-/* Open a TCP tunnel to `port` on device `device_id`.
- * Returns a new socket connected to the device, or MUX_INVALID_SOCKET.
- * The original `sock` is consumed (usbmuxd repurposes it as the tunnel). */
-mux_socket_t mux_connect_device(mux_socket_t sock, int device_id, uint16_t port);
+/* Open a TCP tunnel to `port` on device `device_id`, over a new connection to
+ * usbmuxd. Returns a socket connected to the device, or MUX_INVALID_SOCKET if
+ * nothing on the device is listening on that port. */
+mux_socket_t mux_connect_device(int device_id, uint16_t port);
 
 /* Close a mux socket. */
 void mux_close(mux_socket_t sock);

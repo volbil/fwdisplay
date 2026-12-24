@@ -5,17 +5,22 @@
 @implementation FWDFrameDecoder {
     dispatch_queue_t _decodeQueue;
 
+    // Only used on _decodeQueue
+    CALayer *_layer;
+    NSUInteger _shownGeneration;
+
     // Guarded by @synchronized(self)
     NSData *_pendingData;
     uint32_t _pendingIndex;
-    NSTimeInterval _pendingReceivedAt;
+    NSTimeInterval _pendingSubmittedAt;
     BOOL _decoding;
     NSUInteger _generation;     // bumped by reset
 }
 
-- (instancetype)init {
+- (instancetype)initWithLayer:(CALayer *)layer {
     self = [super init];
     if (self) {
+        _layer = layer;
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _decodeQueue = dispatch_queue_create("com.fwdisplay.decode", attr);
@@ -27,12 +32,12 @@
     @synchronized(self) {
         _pendingData = jpegData;
         _pendingIndex = frameIndex;
-        _pendingReceivedAt = CACurrentMediaTime();
+        _pendingSubmittedAt = CACurrentMediaTime();
         if (_decoding) return;
         _decoding = YES;
     }
     dispatch_async(_decodeQueue, ^{
-        [self decodePendingFrames];
+        [self showPendingFrames];
     });
 }
 
@@ -41,15 +46,24 @@
         _pendingData = nil;
         _generation++;
     }
+    dispatch_async(_decodeQueue, ^{
+        NSUInteger generation;
+        @synchronized(self) {
+            generation = self->_generation;
+        }
+        // Keep a frame that was submitted and shown after the reset
+        if (self->_shownGeneration != generation) {
+            [self showImage:NULL];
+        }
+    });
 }
 
-- (void)decodePendingFrames {
+- (void)showPendingFrames {
     while (YES) {
         @autoreleasepool {
             NSData *data;
             uint32_t index;
-            NSTimeInterval receivedAt;
-            NSUInteger generation;
+            NSTimeInterval submittedAt;
             @synchronized(self) {
                 if (!_pendingData) {
                     _decoding = NO;
@@ -57,44 +71,47 @@
                 }
                 data = _pendingData;
                 index = _pendingIndex;
-                receivedAt = _pendingReceivedAt;
-                generation = _generation;
+                submittedAt = _pendingSubmittedAt;
+                _shownGeneration = _generation;
                 _pendingData = nil;
             }
 
             NSTimeInterval start = CACurrentMediaTime();
             CGImageRef image = [self newImageFromJPEG:data];
-            NSTimeInterval decodeTime = CACurrentMediaTime() - start;
             if (!image) {
                 NSLog(@"[FWDisplay] Could not decode frame %u", index);
+                continue;
             }
-
-            // Waiting for the main queue means at most one decoded frame exists
-            // at a time, and a newer JPEG can still replace the pending one.
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                BOOL current;
-                @synchronized(self) {
-                    current = (generation == self->_generation);
-                }
-                FWDDisplayHandler handler = self.displayHandler;
-                if (current && handler) {
-                    handler(image, index, receivedAt, decodeTime);
-                }
-            });
+            [self showImage:image];
             CGImageRelease(image);
+
+            NSTimeInterval now = CACurrentMediaTime();
+            FWDDisplayedHandler handler = self.displayedHandler;
+            if (handler) {
+                handler(index, now - start, now - submittedAt);
+            }
         }
     }
 }
 
+// The image is not decoded here but by Core Animation, in showImage:. On an iPad 2
+// that takes 18 ms in total. Decoding here first, with
+// kCGImageSourceShouldCacheImmediately, takes a slower path: 50 ms in total.
 - (CGImageRef)newImageFromJPEG:(NSData *)data CF_RETURNS_RETAINED {
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return NULL;
-
-    // Without this ImageIO decodes lazily, on the main thread, at first draw
-    NSDictionary *options = @{ (__bridge id)kCGImageSourceShouldCacheImmediately : @YES };
-    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
     CFRelease(source);
     return image;
+}
+
+- (void)showImage:(CGImageRef)image {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _layer.contents = (__bridge id)image;
+    [CATransaction commit];
+    // This queue has no run loop to do it: decode and pass on to the display now
+    [CATransaction flush];
 }
 
 @end
