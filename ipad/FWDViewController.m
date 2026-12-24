@@ -25,6 +25,8 @@ enum {
     self = [super init];
     if (self) {
         _frameLayer = [CALayer layer];
+        _cursorLayer = [CALayer layer];
+        [_frameLayer addSublayer:_cursorLayer];
     }
     return self;
 }

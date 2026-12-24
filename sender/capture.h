@@ -35,6 +35,10 @@ int capture_init(int display_index, int fps);
  * Returns 1 if something changed, 0 on timeout, or one of the values above if
  * there will be no more frames. */
 int capture_wait(double timeout_sec);
+
+/* Whether to draw the cursor into the frames. capture_init() turns it on.
+ * May be called from any thread. */
+void capture_draw_cursor(int enabled);
 #endif
 
 /* Grab one frame. Fills `frame` with a pointer to an internal buffer.

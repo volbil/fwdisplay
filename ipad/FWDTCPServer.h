@@ -1,9 +1,16 @@
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 // Called on a background queue with the raw JPEG bytes of each received frame.
 // jpegData owns its bytes, so it can be kept after the handler returns.
 // frameIndex counts frames on the current connection, starting at 1.
 typedef void (^FWDFrameHandler)(NSData *jpegData, uint32_t frameIndex);
+
+// Called on a background queue when the mouse cursor looks different or has moved.
+// Positions and sizes are fractions of the screen. index counts positions on the
+// current connection, starting at 1.
+typedef void (^FWDCursorImageHandler)(CGImageRef image, CGSize size, CGPoint hotspot);
+typedef void (^FWDCursorMoveHandler)(CGPoint position, BOOL visible, uint32_t index);
 
 // Called on a background queue when the client disconnects.
 typedef void (^FWDDisconnectHandler)(void);
@@ -11,6 +18,8 @@ typedef void (^FWDDisconnectHandler)(void);
 @interface FWDTCPServer : NSObject
 
 @property (nonatomic, copy) FWDFrameHandler frameHandler;
+@property (nonatomic, copy) FWDCursorImageHandler cursorImageHandler;
+@property (nonatomic, copy) FWDCursorMoveHandler cursorMoveHandler;
 @property (nonatomic, copy) FWDDisconnectHandler disconnectHandler;
 
 - (instancetype)initWithPort:(uint16_t)port;
@@ -29,5 +38,8 @@ typedef void (^FWDDisconnectHandler)(void);
 - (void)sendDisplayedFrame:(uint32_t)frameIndex
                 decodeTime:(NSTimeInterval)decodeTime
                  totalTime:(NSTimeInterval)totalTime;
+
+// Tell the sender that a cursor position has been displayed. Thread-safe.
+- (void)sendDisplayedCursor:(uint32_t)index totalTime:(NSTimeInterval)totalTime;
 
 @end

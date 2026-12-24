@@ -11,6 +11,7 @@
 #ifndef USBMUX_H
 #define USBMUX_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -33,6 +34,9 @@ int mux_wait_for_devices(mux_socket_t sock, int *ids, int max_ids);
  * usbmuxd. Returns a socket connected to the device, or MUX_INVALID_SOCKET if
  * nothing on the device is listening on that port. */
 mux_socket_t mux_connect_device(int device_id, uint16_t port);
+
+/* Send all of `buf`. Returns 0 on success, -1 if the connection is gone. */
+int mux_send_all(mux_socket_t sock, const void *buf, size_t len);
 
 /* Close a mux socket. */
 void mux_close(mux_socket_t sock);

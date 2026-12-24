@@ -48,7 +48,7 @@ typedef struct {
 
 /* ---------- helpers ---------- */
 
-static int send_all(mux_socket_t sock, const void *buf, size_t len) {
+int mux_send_all(mux_socket_t sock, const void *buf, size_t len) {
     const char *p = (const char *)buf;
     while (len > 0) {
         int n = send(sock, p, (int)len, 0);
@@ -78,8 +78,8 @@ static int mux_send_plist(mux_socket_t sock, uint32_t tag, const char *xml) {
     hdr.type    = MUX_TYPE_PLIST;
     hdr.tag     = tag;
 
-    if (send_all(sock, &hdr, MUX_HEADER_SIZE) < 0) return -1;
-    if (send_all(sock, xml, xml_len) < 0) return -1;
+    if (mux_send_all(sock, &hdr, MUX_HEADER_SIZE) < 0) return -1;
+    if (mux_send_all(sock, xml, xml_len) < 0) return -1;
     return 0;
 }
 

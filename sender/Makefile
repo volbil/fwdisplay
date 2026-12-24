@@ -7,7 +7,7 @@ COMMON_SRC = sender.c usbmux.c
 UNAME := $(shell uname -s)
 
 ifeq ($(UNAME),Darwin)
-    PLATFORM_SRC = touch.c
+    PLATFORM_SRC = touch.c cursor_stream.c
     OBJC_SRC     = capture_mac.m virtual_display.m cursor_mac.m
     CFLAGS  = -O2 -Wall -Wextra
     OBJCFLAGS = -O2 -Wall -fobjc-arc

@@ -19,8 +19,11 @@
 #include <sys/socket.h>
 
 #define MSG_TYPE_TOUCH  0x01
-#define MSG_TYPE_FRAME  0x02
+#define MSG_TYPE_ACK    0x02
+#define MSG_TYPE_HELLO  0x03
 #define MSG_SIZE        10
+
+#define FEATURE_CURSOR  0x01
 
 enum {
     PHASE_BEGAN      = 0,
@@ -34,7 +37,8 @@ static pthread_t s_thread;
 static volatile int s_running;
 static mux_socket_t s_sock;
 static CGDirectDisplayID s_display;
-static frame_ack_fn s_on_ack;
+static ack_fn s_on_ack;
+static cursor_support_fn s_on_cursor_support;
 static int s_mouse_down;
 static CGPoint s_mouse_pos;    /* where the last touch was */
 
@@ -138,8 +142,12 @@ static void *touch_thread(void *arg) {
             break;
         }
 
-        if (buf[0] == MSG_TYPE_FRAME) {
-            s_on_ack(decode_be32(&buf[2]), buf[1] == 1,
+        if (buf[0] == MSG_TYPE_HELLO) {
+            if (buf[1] & FEATURE_CURSOR) s_on_cursor_support(s_sock, s_display);
+            continue;
+        }
+        if (buf[0] == MSG_TYPE_ACK) {
+            s_on_ack(decode_be32(&buf[2]), buf[1],
                      decode_be_time(&buf[6]), decode_be_time(&buf[8]));
             continue;
         }
@@ -157,10 +165,12 @@ static void *touch_thread(void *arg) {
     return NULL;
 }
 
-void touch_start(mux_socket_t sock, CGDirectDisplayID display, frame_ack_fn on_ack) {
+void touch_start(mux_socket_t sock, CGDirectDisplayID display,
+                 ack_fn on_ack, cursor_support_fn on_cursor_support) {
     s_sock = sock;
     s_display = display;
     s_on_ack = on_ack;
+    s_on_cursor_support = on_cursor_support;
     s_mouse_down = 0;
     s_running = 1;
     pthread_create(&s_thread, NULL, touch_thread, NULL);

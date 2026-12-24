@@ -13,6 +13,7 @@
 #ifdef __APPLE__
 #include "virtual_display.h"
 #include "touch.h"
+#include "cursor_stream.h"
 #include <pthread.h>
 #endif
 
@@ -89,23 +90,24 @@ static double time_now(void) {
 
 /* ---------- frame sending ---------- */
 
-static int send_all_bytes(mux_socket_t sock, const void *buf, size_t len) {
-    const char *p = (const char *)buf;
-    while (len > 0) {
-        int n = send(sock, p, (int)len, 0);
-        if (n <= 0) return -1;
-        p += n;
-        len -= n;
-    }
-    return 0;
-}
+#ifdef __APPLE__
+/* Cursor updates are sent from another thread, in between frames */
+static pthread_mutex_t s_send_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 static int send_frame(mux_socket_t sock, const unsigned char *jpeg, unsigned long jpeg_size) {
-    /* Wire format: [4-byte BE length][JPEG data] */
+    /* Wire format: [4-byte BE length][JPEG data]. The first byte of the length is
+     * always 0: that sets frames apart from the messages in cursor_stream.h. */
     uint32_t hdr = htonl((uint32_t)jpeg_size);
-    if (send_all_bytes(sock, &hdr, 4) < 0) return -1;
-    if (send_all_bytes(sock, jpeg, jpeg_size) < 0) return -1;
-    return 0;
+#ifdef __APPLE__
+    pthread_mutex_lock(&s_send_lock);
+#endif
+    int rc = mux_send_all(sock, &hdr, 4);
+    if (rc == 0) rc = mux_send_all(sock, jpeg, jpeg_size);
+#ifdef __APPLE__
+    pthread_mutex_unlock(&s_send_lock);
+#endif
+    return rc;
 }
 
 #ifdef __APPLE__
@@ -148,12 +150,16 @@ static void acks_frame_sending(double captured_at) {
     pthread_mutex_unlock(&s_ack_lock);
 }
 
-static void on_frame_ack(uint32_t index, int displayed,
-                         double decode_sec, double ipad_sec) {
+static void on_ack(uint32_t index, int stage, double decode_sec, double ipad_sec) {
+    if (stage == ACK_CURSOR_DISPLAYED) {
+        cursor_stream_displayed(index);
+        return;
+    }
+
     pthread_mutex_lock(&s_ack_lock);
     if (index > s_sent) {
         /* not a frame we sent */
-    } else if (!displayed) {
+    } else if (stage == ACK_FRAME_RECEIVED) {
         if (index > s_received) s_received = index;
         pthread_cond_signal(&s_ack_cond);
     } else if (s_sent - index < SENT_RING) {
@@ -187,6 +193,14 @@ static delay_stats_t acks_take_stats(void) {
     memset(&s_delays, 0, sizeof(s_delays));
     pthread_mutex_unlock(&s_ack_lock);
     return d;
+}
+
+/* ---------- cursor ---------- */
+
+/* The cursor is part of the frames until the iPad says it can draw it by itself */
+static void on_cursor_support(mux_socket_t sock, CGDirectDisplayID display) {
+    cursor_stream_start(sock, &s_send_lock, display);
+    capture_draw_cursor(0);
 }
 
 #else
@@ -603,7 +617,7 @@ int main(int argc, char **argv) {
             CGDirectDisplayID display = (uint32_t)capture_display < id_count
                                         ? ids[capture_display] : CGMainDisplayID();
             acks_reset();
-            touch_start(sock, display, on_frame_ack);
+            touch_start(sock, display, on_ack, on_cursor_support);
         }
 #endif
 
@@ -676,6 +690,11 @@ int main(int argc, char **argv) {
                             d.count / elapsed, d.delay / d.count * 1e3, d.max_delay * 1e3,
                             d.ipad / d.count * 1e3, d.decode / d.count * 1e3);
                 }
+                cursor_stats_t c = cursor_stream_take_stats();
+                if (c.count > 0) {
+                    fprintf(stderr, " | cursor %.0f/s, delay %.0f ms (max %.0f)",
+                            c.count / elapsed, c.delay / c.count * 1e3, c.max_delay * 1e3);
+                }
 #endif
                 fprintf(stderr, "\n");
                 reported_count = frame_count;
@@ -698,6 +717,7 @@ int main(int argc, char **argv) {
         g_active_sock = MUX_INVALID_SOCKET;
 #ifdef __APPLE__
         touch_stop();
+        cursor_stream_stop();
 #endif
         mux_close(sock);
         capture_cleanup();

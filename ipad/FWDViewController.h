@@ -11,6 +11,9 @@
 // shows whenever the layer is empty. May be updated from any thread.
 @property (nonatomic, strong, readonly) CALayer *frameLayer;
 
+// Layer for the mouse cursor, on top of the frames. May be updated from any thread.
+@property (nonatomic, strong, readonly) CALayer *cursorLayer;
+
 - (void)showLoadingIndicator;
 - (void)hideLoadingIndicator;
 

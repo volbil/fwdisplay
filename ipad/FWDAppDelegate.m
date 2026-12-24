@@ -2,9 +2,11 @@
 #import "FWDViewController.h"
 #import "FWDTCPServer.h"
 #import "FWDFrameDecoder.h"
+#import "FWDCursor.h"
 
 @interface FWDAppDelegate ()
 @property (nonatomic, strong) FWDFrameDecoder *decoder;
+@property (nonatomic, strong) FWDCursor *cursor;
 @end
 
 @implementation FWDAppDelegate
@@ -24,7 +26,9 @@
     self.viewController.server = self.server;
 
     self.decoder = [[FWDFrameDecoder alloc] initWithLayer:self.viewController.frameLayer];
+    self.cursor = [[FWDCursor alloc] initWithLayer:self.viewController.cursorLayer];
     __weak FWDFrameDecoder *decoder = self.decoder;
+    __weak FWDCursor *cursor = self.cursor;
     __weak FWDTCPServer *server = self.server;
 
     self.server.frameHandler = ^(NSData *jpegData, uint32_t frameIndex) {
@@ -36,8 +40,21 @@
         [server sendDisplayedFrame:frameIndex decodeTime:decodeTime totalTime:totalTime];
     };
 
+    self.server.cursorImageHandler = ^(CGImageRef image, CGSize size, CGPoint hotspot) {
+        [cursor setImage:image size:size hotspot:hotspot];
+    };
+
+    self.server.cursorMoveHandler = ^(CGPoint position, BOOL visible, uint32_t index) {
+        [cursor moveTo:position visible:visible index:index];
+    };
+
+    self.cursor.displayedHandler = ^(uint32_t index, NSTimeInterval totalTime) {
+        [server sendDisplayedCursor:index totalTime:totalTime];
+    };
+
     self.server.disconnectHandler = ^{
         [decoder reset];
+        [cursor reset];
     };
 
     [self.server start];

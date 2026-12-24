@@ -42,6 +42,7 @@ static pthread_cond_t    s_frame_cond = PTHREAD_COND_INITIALIZER;
 static int               s_frame_ready;
 static double            s_frame_time;   /* when the latest frame arrived */
 static int               s_stopped;      /* 0, or what capture_wait() returns */
+static int               s_draw_cursor;  /* into the frames */
 
 /* The fields below are only used by the thread that calls capture_*() */
 static double            s_frame_interval;
@@ -143,7 +144,7 @@ static FWDCaptureDelegate *s_delegate;
 
 /* ---------- Cursor ---------- */
 
-/* Update s_cursor. Returns 1 if it now looks different on this display. */
+/* Update s_cursor. Returns 1 if it now looks different in the frames. */
 static int cursor_refresh(void) {
     double x, y;
     cursor_info_t ci;
@@ -151,8 +152,12 @@ static int cursor_refresh(void) {
     /* Look this up every time: displays can be rearranged while streaming */
     CGRect bounds = CGDisplayBounds(s_display_id);
 
+    pthread_mutex_lock(&s_lock);
+    int draw = s_draw_cursor;
+    pthread_mutex_unlock(&s_lock);
+
     /* Check the position first: the image is not needed on other displays */
-    int visible = cursor_position(&x, &y) == 0 &&
+    int visible = draw && cursor_position(&x, &y) == 0 &&
                   CGRectContainsPoint(bounds, CGPointMake(x, y)) &&
                   cursor_get(&ci) == 0;
     if (!visible) {
@@ -223,6 +228,7 @@ static int start_capture(int display_index, int fps) {
     @autoreleasepool {
         s_frame_interval = 1.0 / fps;
         s_stopped = 0;
+        s_draw_cursor = 1;
 
         /* Find the target display */
         uint32_t max_displays = 16;
@@ -362,6 +368,7 @@ int capture_wait(double timeout_sec) {
         double tick = s_cursor_tick + s_frame_interval;
         double overdue = s_frame_time + 1.5 * s_frame_interval;
         if (tick < overdue) tick = overdue;
+        if (!s_draw_cursor && !s_cursor.visible) tick = deadline;  /* no need to */
 
         if (now >= tick) {
             /* Step from the planned time, so late wakeups don't add up */
@@ -381,6 +388,13 @@ int capture_wait(double timeout_sec) {
     int result = s_stopped ? s_stopped : s_frame_ready;
     pthread_mutex_unlock(&s_lock);
     return result;
+}
+
+void capture_draw_cursor(int enabled) {
+    pthread_mutex_lock(&s_lock);
+    s_draw_cursor = enabled;
+    pthread_cond_signal(&s_frame_cond);
+    pthread_mutex_unlock(&s_lock);
 }
 
 int capture_grab(capture_frame_t *frame) {

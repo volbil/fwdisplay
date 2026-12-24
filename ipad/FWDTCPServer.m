@@ -7,32 +7,54 @@
 
 // Wire protocol:
 //
-// Sender → iPad (frames):
-//   [ 4 bytes big-endian uint32: JPEG length ][ N bytes: JPEG data ]
+// Sender → iPad:
+//   [ 1 byte: msg type ][ 3 bytes: BE length N ][ N bytes: data ]
+//   type 0x00, frame: JPEG data
+//   type 0x01, cursor position:
+//     [ 4 bytes: uint32 BE index ][ 1 byte: visible ][ 4 bytes: float BE x ][ 4 bytes: float BE y ]
+//   type 0x02, cursor image:
+//     [ 4 x 4 bytes: float BE width, height, hotspot x, hotspot y ]
+//     [ 2 x 2 bytes: uint16 BE width and height in pixels ][ pixels: BGRA premultiplied ]
+//   Cursor positions and sizes are fractions of the screen, 0.0–1.0.
 //
 // iPad → Sender (touch events):
 //   [ 1 byte: msg type 0x01 ][ 1 byte: phase ][ 4 bytes: float BE x ][ 4 bytes: float BE y ]
 //
-// iPad → Sender (frame confirmations):
-//   [ 1 byte: msg type 0x02 ][ 1 byte: stage ][ 4 bytes: uint32 BE frame index ]
+// iPad → Sender (confirmations):
+//   [ 1 byte: msg type 0x02 ][ 1 byte: stage ][ 4 bytes: uint32 BE index ]
 //   [ 2 bytes: uint16 BE decode time ][ 2 bytes: uint16 BE received-to-displayed time ]
-//   stage: 0=received, 1=displayed (frames replaced by a newer one never are)
+//   stage: 0=frame received, 1=frame displayed, 2=cursor position displayed
+//   Frames and positions that a newer one replaced are never displayed.
 //   Times are in units of 0.1 ms and only set once displayed.
-//   Frames are counted from 1 on each connection.
+//   Both are counted from 1 on each connection.
+//
+// iPad → Sender (once, right after connecting):
+//   [ 1 byte: msg type 0x03 ][ 1 byte: features ][ 8 bytes: 0 ]
+//   features: bit 0=draws the cursor by itself; without it, it is part of the frames
 //
 // Both directions use the same full-duplex TCP connection.
 
 enum {
     kHeaderSize  = 4,
     kMessageSize = 10,   // every iPad → Sender message
+    kCursorPositionSize  = 13,
+    kCursorImageInfoSize = 20,
 };
 static const uint32_t kMaxFrameSize = 8 * 1024 * 1024;
+// Sender → iPad
+static const uint8_t kMsgTypeFrame          = 0x00;
+static const uint8_t kMsgTypeCursorPosition = 0x01;
+static const uint8_t kMsgTypeCursorImage    = 0x02;
+// iPad → Sender
 static const uint8_t kMsgTypeTouch = 0x01;
-static const uint8_t kMsgTypeFrame = 0x02;
+static const uint8_t kMsgTypeAck   = 0x02;
+static const uint8_t kMsgTypeHello = 0x03;
+static const uint8_t kFeatureCursor = 0x01;
 
 enum {
-    FWDFrameStageReceived  = 0,
-    FWDFrameStageDisplayed = 1,
+    FWDStageFrameReceived   = 0,
+    FWDStageFrameDisplayed  = 1,
+    FWDStageCursorDisplayed = 2,
 };
 
 @interface FWDTCPServer ()
@@ -156,6 +178,9 @@ enum {
         int noDelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
 
+        uint8_t hello[kMessageSize] = { kMsgTypeHello, kFeatureCursor };
+        [self sendMessage:[NSData dataWithBytes:hello length:sizeof(hello)]];
+
         // Read loop runs synchronously on readQueue; blocks until disconnect
         dispatch_sync(self.readQueue, ^{
             [self runReadLoopOnSocket:cfd];
@@ -186,46 +211,100 @@ enum {
 
     while (self.running) {
         @autoreleasepool {
-            // 1. Read 4-byte big-endian length header
+            // 1. Read 4-byte header: message type and big-endian length
             if (![self readExact:fd buffer:header length:kHeaderSize]) {
                 break;
             }
 
-            uint32_t frameLen = ((uint32_t)header[0] << 24) |
-                                ((uint32_t)header[1] << 16) |
-                                ((uint32_t)header[2] <<  8) |
-                                ((uint32_t)header[3]);
+            uint8_t type = header[0];
+            uint32_t length = ((uint32_t)header[1] << 16) |
+                              ((uint32_t)header[2] <<  8) |
+                              ((uint32_t)header[3]);
 
-            if (frameLen == 0 || frameLen > kMaxFrameSize) {
-                NSLog(@"[FWDisplay] Invalid frame length %u, dropping connection", frameLen);
+            if (length == 0 || length > kMaxFrameSize) {
+                NSLog(@"[FWDisplay] Invalid message length %u, dropping connection", length);
                 break;
             }
 
-            // 2. Read frame body. Each frame gets its own buffer because it is
+            // 2. Read the message. Each one gets its own buffer because frames are
             //    decoded on another queue while the next one is being received.
-            uint8_t *body = (uint8_t *)malloc(frameLen);
+            uint8_t *body = (uint8_t *)malloc(length);
             if (!body) {
-                NSLog(@"[FWDisplay] malloc failed for %u bytes", frameLen);
+                NSLog(@"[FWDisplay] malloc failed for %u bytes", length);
                 break;
             }
-            if (![self readExact:fd buffer:body length:frameLen]) {
+            if (![self readExact:fd buffer:body length:length]) {
                 free(body);
                 break;
             }
+            // NSData takes ownership of the buffer
+            NSData *data = [NSData dataWithBytesNoCopy:body length:length freeWhenDone:YES];
 
-            frameIndex++;
-            [self sendFrameStage:FWDFrameStageReceived index:frameIndex decodeTime:0 totalTime:0];
-
-            // 3. Deliver to handler — NSData takes ownership of the buffer
-            NSData *frame = [NSData dataWithBytesNoCopy:body
-                                                 length:frameLen
-                                           freeWhenDone:YES];
-            FWDFrameHandler handler = self.frameHandler;
-            if (handler) {
-                handler(frame, frameIndex);
+            // 3. Deliver to handler
+            if (type == kMsgTypeFrame) {
+                frameIndex++;
+                [self sendStage:FWDStageFrameReceived index:frameIndex decodeTime:0 totalTime:0];
+                FWDFrameHandler handler = self.frameHandler;
+                if (handler) {
+                    handler(data, frameIndex);
+                }
+            } else if (type == kMsgTypeCursorPosition) {
+                [self handleCursorPosition:data];
+            } else if (type == kMsgTypeCursorImage) {
+                [self handleCursorImage:data];
             }
         }
     }
+}
+
+static uint32_t FWDReadUInt32(const uint8_t *p) {
+    uint32_t value;
+    memcpy(&value, p, 4);
+    return ntohl(value);
+}
+
+static float FWDReadFloat(const uint8_t *p) {
+    uint32_t bits = FWDReadUInt32(p);
+    float value;
+    memcpy(&value, &bits, 4);
+    return value;
+}
+
+- (void)handleCursorPosition:(NSData *)data {
+    if (data.length != kCursorPositionSize) return;
+    const uint8_t *p = (const uint8_t *)data.bytes;
+
+    FWDCursorMoveHandler handler = self.cursorMoveHandler;
+    if (handler) {
+        handler(CGPointMake(FWDReadFloat(p + 5), FWDReadFloat(p + 9)), p[4] != 0, FWDReadUInt32(p));
+    }
+}
+
+- (void)handleCursorImage:(NSData *)data {
+    if (data.length < kCursorImageInfoSize) return;
+    const uint8_t *p = (const uint8_t *)data.bytes;
+    size_t width  = ((size_t)p[16] << 8) | p[17];
+    size_t height = ((size_t)p[18] << 8) | p[19];
+    if (width == 0 || height == 0 ||
+        data.length != kCursorImageInfoSize + width * height * 4) return;
+
+    NSData *pixels = [data subdataWithRange:NSMakeRange(kCursorImageInfoSize, width * height * 4)];
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, colorSpace,
+                                     kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                                     provider, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(colorSpace);
+    CGDataProviderRelease(provider);
+    if (!image) return;
+
+    FWDCursorImageHandler handler = self.cursorImageHandler;
+    if (handler) {
+        handler(image,
+                CGSizeMake(FWDReadFloat(p), FWDReadFloat(p + 4)),
+                CGPointMake(FWDReadFloat(p + 8), FWDReadFloat(p + 12)));
+    }
+    CGImageRelease(image);
 }
 
 #pragma mark - Sending to the sender
@@ -259,25 +338,29 @@ static uint16_t FWDTenthsOfMs(NSTimeInterval seconds) {
 - (void)sendDisplayedFrame:(uint32_t)frameIndex
                 decodeTime:(NSTimeInterval)decodeTime
                  totalTime:(NSTimeInterval)totalTime {
-    [self sendFrameStage:FWDFrameStageDisplayed
-                   index:frameIndex
-              decodeTime:decodeTime
-               totalTime:totalTime];
+    [self sendStage:FWDStageFrameDisplayed
+              index:frameIndex
+         decodeTime:decodeTime
+          totalTime:totalTime];
 }
 
-- (void)sendFrameStage:(uint8_t)stage
-                 index:(uint32_t)frameIndex
-            decodeTime:(NSTimeInterval)decodeTime
-             totalTime:(NSTimeInterval)totalTime {
+- (void)sendDisplayedCursor:(uint32_t)index totalTime:(NSTimeInterval)totalTime {
+    [self sendStage:FWDStageCursorDisplayed index:index decodeTime:0 totalTime:totalTime];
+}
+
+- (void)sendStage:(uint8_t)stage
+            index:(uint32_t)index
+       decodeTime:(NSTimeInterval)decodeTime
+        totalTime:(NSTimeInterval)totalTime {
     // Pack: [type 1B][stage 1B][index 4B BE][decode 2B BE][total 2B BE]
     uint8_t buf[kMessageSize];
-    buf[0] = kMsgTypeFrame;
+    buf[0] = kMsgTypeAck;
     buf[1] = stage;
 
-    uint32_t index = htonl(frameIndex);
+    uint32_t indexBE = htonl(index);
     uint16_t decode = htons(FWDTenthsOfMs(decodeTime));
     uint16_t total = htons(FWDTenthsOfMs(totalTime));
-    memcpy(&buf[2], &index, 4);
+    memcpy(&buf[2], &indexBE, 4);
     memcpy(&buf[6], &decode, 2);
     memcpy(&buf[8], &total, 2);
 
