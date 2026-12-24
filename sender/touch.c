@@ -3,17 +3,21 @@
  *           (also reads frame confirmations, which share the connection)
  *
  * Left click:       single-finger tap
+ * Double-click:     two of them
  * Right click:      two-finger tap (phase=4 from iPad)
  * Drag:             touch and move
+ * Scroll:           move two fingers (phase=5 from iPad)
  */
 
 #ifdef __APPLE__
 
 #include "touch.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -26,12 +30,18 @@
 
 #define FEATURE_CURSOR  0x01
 
+/* Presses that follow each other this closely are one double-click. A finger does not
+ * hit the same spot twice as well as a mouse does. */
+#define DOUBLE_CLICK_SEC      0.5
+#define DOUBLE_CLICK_DISTANCE 24.0  /* points */
+
 enum {
     PHASE_BEGAN      = 0,
     PHASE_MOVED      = 1,
     PHASE_ENDED      = 2,
     PHASE_CANCELLED  = 3,
     PHASE_RIGHTCLICK = 4,
+    PHASE_SCROLL     = 5,
 };
 
 static pthread_t s_thread;
@@ -43,6 +53,12 @@ static cursor_support_fn s_on_cursor_support;
 static orientation_fn s_on_orientation;
 static int s_mouse_down;
 static CGPoint s_mouse_pos;    /* where the last touch was */
+
+static CGPoint s_press_pos;    /* where the button was last pressed */
+static double s_press_time;
+static int s_clicks;           /* 1 = single click, 2 = double-click, ... */
+static CGPoint s_offset;       /* added to touches while the button is down */
+static CGPoint s_scroll_rest;  /* fraction of a point, still to be scrolled */
 
 static int recv_all(mux_socket_t sock, void *buf, size_t len) {
     char *p = (char *)buf;
@@ -77,23 +93,73 @@ static double decode_be_time(const uint8_t *p) {
     return ntohs(v) * 1e-4;
 }
 
-static void post_mouse_event(CGEventType type, CGPoint pos, CGMouseButton button) {
+static double now_sec(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
+
+static void post_mouse_event(CGEventType type, CGPoint pos, CGMouseButton button, int clicks) {
     CGEventRef ev = CGEventCreateMouseEvent(NULL, type, pos, button);
     if (ev) {
+        /* Without this, no app would see a double-click */
+        CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clicks);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
 }
 
+static void press_mouse(CGPoint pos) {
+    double now = now_sec();
+    if (now - s_press_time < DOUBLE_CLICK_SEC &&
+        hypot(pos.x - s_press_pos.x, pos.y - s_press_pos.y) < DOUBLE_CLICK_DISTANCE) {
+        /* Click the very same spot again, not what is next to it */
+        s_clicks++;
+        s_offset = CGPointMake(s_press_pos.x - pos.x, s_press_pos.y - pos.y);
+    } else {
+        s_clicks = 1;
+        s_offset = CGPointZero;
+        s_press_pos = pos;
+    }
+    s_press_time = now;
+    post_mouse_event(kCGEventLeftMouseDown, s_press_pos, kCGMouseButtonLeft, s_clicks);
+    s_mouse_down = 1;
+}
+
+static CGPoint held_position(CGPoint pos) {
+    return CGPointMake(pos.x + s_offset.x, pos.y + s_offset.y);
+}
+
 static void release_mouse(CGPoint pos) {
     if (!s_mouse_down) return;
-    post_mouse_event(kCGEventLeftMouseUp, pos, kCGMouseButtonLeft);
+    post_mouse_event(kCGEventLeftMouseUp, held_position(pos), kCGMouseButtonLeft, s_clicks);
     s_mouse_down = 0;
+}
+
+/* Scrolls what is under the mouse cursor, so that it follows the fingers */
+static void scroll(double dx, double dy) {
+    s_scroll_rest.x += dx;
+    s_scroll_rest.y += dy;
+    int32_t x = (int32_t)lround(s_scroll_rest.x), y = (int32_t)lround(s_scroll_rest.y);
+    if (x == 0 && y == 0) return;
+    s_scroll_rest.x -= x;
+    s_scroll_rest.y -= y;
+
+    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, y, x);
+    if (ev) {
+        /* The cursor may still be on its way there */
+        CGEventSetLocation(ev, s_mouse_pos);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
 }
 
 static void handle_touch(uint8_t phase, float nx, float ny) {
     /* Look this up every time: displays can be rearranged while streaming */
     CGRect bounds = CGDisplayBounds(s_display);
+    if (phase == PHASE_SCROLL) {
+        scroll(nx * bounds.size.width, ny * bounds.size.height);
+        return;
+    }
+
     CGPoint pos;
     pos.x = bounds.origin.x + nx * bounds.size.width;
     pos.y = bounds.origin.y + ny * bounds.size.height;
@@ -101,15 +167,16 @@ static void handle_touch(uint8_t phase, float nx, float ny) {
 
     switch (phase) {
         case PHASE_BEGAN:
-            post_mouse_event(kCGEventLeftMouseDown, pos, kCGMouseButtonLeft);
-            s_mouse_down = 1;
+            press_mouse(pos);
             break;
 
         case PHASE_MOVED:
             if (s_mouse_down) {
-                post_mouse_event(kCGEventLeftMouseDragged, pos, kCGMouseButtonLeft);
+                s_press_time = -DOUBLE_CLICK_SEC;  /* a click after a drag is a new one */
+                post_mouse_event(kCGEventLeftMouseDragged, held_position(pos),
+                                 kCGMouseButtonLeft, s_clicks);
             } else {
-                post_mouse_event(kCGEventMouseMoved, pos, kCGMouseButtonLeft);
+                post_mouse_event(kCGEventMouseMoved, pos, kCGMouseButtonLeft, 0);
             }
             break;
 
@@ -118,15 +185,10 @@ static void handle_touch(uint8_t phase, float nx, float ny) {
             release_mouse(pos);
             break;
 
-        case PHASE_RIGHTCLICK: {
-            /* Two-finger tap → right click at current cursor position */
-            CGEventRef locEv = CGEventCreate(NULL);
-            CGPoint cur = CGEventGetLocation(locEv);
-            CFRelease(locEv);
-            post_mouse_event(kCGEventRightMouseDown, cur, kCGMouseButtonRight);
-            post_mouse_event(kCGEventRightMouseUp, cur, kCGMouseButtonRight);
+        case PHASE_RIGHTCLICK:
+            post_mouse_event(kCGEventRightMouseDown, pos, kCGMouseButtonRight, 1);
+            post_mouse_event(kCGEventRightMouseUp, pos, kCGMouseButtonRight, 1);
             break;
-        }
     }
 }
 
@@ -134,7 +196,7 @@ static void *touch_thread(void *arg) {
     (void)arg;
     uint8_t buf[MSG_SIZE];
 
-    fprintf(stderr, "[fwdisplay] Touch input active (two-finger tap = right click)\n");
+    fprintf(stderr, "[fwdisplay] Touch input active (two fingers: tap = right click, move = scroll)\n");
 
     while (s_running) {
         if (recv_all(s_sock, buf, MSG_SIZE) < 0) {
@@ -180,6 +242,8 @@ void touch_start(mux_socket_t sock, CGDirectDisplayID display,
     s_on_cursor_support = on_cursor_support;
     s_on_orientation = on_orientation;
     s_mouse_down = 0;
+    s_press_time = -DOUBLE_CLICK_SEC;
+    s_scroll_rest = CGPointZero;
     s_running = 1;
     pthread_create(&s_thread, NULL, touch_thread, NULL);
 }

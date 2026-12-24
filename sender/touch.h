@@ -7,8 +7,9 @@
  *
  * Wire format (iPad → sender):
  *   [1 byte: msg type 0x01][1 byte: phase][4 bytes: float BE x][4 bytes: float BE y]
- *   phase: 0=began, 1=moved, 2=ended, 3=cancelled, 4=right click
- *   x, y: normalized 0.0–1.0
+ *   phase: 0=began, 1=moved, 2=ended, 3=cancelled, 4=right click, 5=scroll
+ *   x, y: normalized 0.0–1.0. For scroll: how far the fingers have moved, as
+ *         fractions of the display
  *
  *   [1 byte: msg type 0x02][1 byte: stage][4 bytes: uint32 BE index]
  *   [2 bytes: uint16 BE decode time][2 bytes: uint16 BE received-to-displayed time]

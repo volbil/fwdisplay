@@ -27,8 +27,9 @@ typedef void (^FWDDisconnectHandler)(void);
 - (void)stop;
 
 // Send a touch event to the connected sender.
-// phase: 0=began, 1=moved, 2=ended, 3=cancelled, 4=right click
-// x, y: normalized coordinates 0.0–1.0
+// phase: 0=began, 1=moved, 2=ended, 3=cancelled, 4=right click, 5=scroll
+// x, y: normalized coordinates 0.0–1.0. For scroll: how far the fingers have moved,
+// as fractions of the video
 // Thread-safe — can be called from any queue.
 - (void)sendTouchWithPhase:(uint8_t)phase x:(float)x y:(float)y;
 

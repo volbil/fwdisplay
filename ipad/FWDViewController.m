@@ -1,16 +1,8 @@
 #import "FWDViewController.h"
 #import "FWDFrameDecoder.h"
 #import "FWDTCPServer.h"
+#import "FWDTouchInput.h"
 #import <QuartzCore/QuartzCore.h>
-
-// Touch phases matching the wire protocol
-enum {
-    FWDTouchPhaseBegan     = 0,
-    FWDTouchPhaseMoved     = 1,
-    FWDTouchPhaseEnded     = 2,
-    FWDTouchPhaseCancelled = 3,
-    FWDTouchPhaseRightClick = 4,
-};
 
 // How long to wait for a frame in the new shape after the iPad was turned
 static const NSTimeInterval kNewShapeTimeout = 1.5;
@@ -34,8 +26,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
 @property (nonatomic, strong) NSTimer *spinnerTimer;
 // Covers the video on the screen, without the black bars
 @property (nonatomic, strong) CALayer *videoLayer;
-// The finger that is holding the mouse button down, if any
-@property (nonatomic, strong) UITouch *activeTouch;
+@property (nonatomic, strong) FWDTouchInput *touchInput;
 // Turns that iOS is still animating
 @property (nonatomic, assign) NSInteger turns;
 // Blurred picture on top of the frames, from the start of a turn until there is a
@@ -90,12 +81,19 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     self.spinner.alpha = 0.6;
     [self.view addSubview:self.spinner];
 
-    // Two-finger tap → right click
-    UITapGestureRecognizer *twoFingerTap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleTwoFingerTap:)];
-    twoFingerTap.numberOfTouchesRequired = 2;
-    twoFingerTap.numberOfTapsRequired = 1;
-    [self.view addGestureRecognizer:twoFingerTap];
+    self.touchInput = [[FWDTouchInput alloc] initWithView:self.view];
+    self.touchInput.server = self.server;
+    self.touchInput.cursor = self.cursor;
+}
+
+- (void)setServer:(FWDTCPServer *)server {
+    _server = server;
+    self.touchInput.server = server;
+}
+
+- (void)setCursor:(FWDCursor *)cursor {
+    _cursor = cursor;
+    self.touchInput.cursor = cursor;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -128,6 +126,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     self.frameLayer.frame = bounds;
     self.videoLayer.frame = video;
     [CATransaction commit];
+    self.touchInput.videoFrame = video;
 
     // The frames and the cursor are laid out on other threads, which show the result
     // right away. Everything here must be on the screen before that, and while iOS sets
@@ -158,69 +157,22 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     [self.spinner stopAnimating];
 }
 
-#pragma mark - Two-finger tap (right click)
-
-- (void)handleTwoFingerTap:(UITapGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateEnded || self.cover) return;
-
-    // Use midpoint of the two fingers
-    [self sendTouchAt:[recognizer locationInView:self.view] phase:FWDTouchPhaseRightClick];
-}
-
-#pragma mark - Single-finger touch handling
-
-- (void)sendTouchAt:(CGPoint)loc phase:(uint8_t)phase {
-    CGRect video = self.videoLayer.frame;
-    if (video.size.width <= 0 || video.size.height <= 0) return;
-
-    float nx = (float)((loc.x - video.origin.x) / video.size.width);
-    float ny = (float)((loc.y - video.origin.y) / video.size.height);
-    if (nx < 0.0f) nx = 0.0f;
-    if (nx > 1.0f) nx = 1.0f;
-    if (ny < 0.0f) ny = 0.0f;
-    if (ny > 1.0f) ny = 1.0f;
-
-    [self.server sendTouchWithPhase:phase x:nx y:ny];
-}
-
-- (void)sendActiveTouchForPhase:(uint8_t)phase {
-    [self sendTouchAt:[self.activeTouch locationInView:self.view] phase:phase];
-}
+#pragma mark - Touches
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
-    [super touchesBegan:touches withEvent:event];
-    // Only a finger that lands on its own controls the mouse, and not on a black bar
-    if (!self.activeTouch && !self.cover && [[event allTouches] count] == 1) {
-        UITouch *touch = [touches anyObject];
-        if (!CGRectContainsPoint(self.videoLayer.frame, [touch locationInView:self.view])) return;
-        self.activeTouch = touch;
-        [self sendActiveTouchForPhase:FWDTouchPhaseBegan];
-    }
+    [self.touchInput touchesBegan:touches withEvent:event];
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
-    [super touchesMoved:touches withEvent:event];
-    // Hold still while other fingers are down
-    if (self.activeTouch && [touches containsObject:self.activeTouch] && [[event allTouches] count] == 1) {
-        [self sendActiveTouchForPhase:FWDTouchPhaseMoved];
-    }
+    [self.touchInput touchesMoved:touches withEvent:event];
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-    [super touchesEnded:touches withEvent:event];
-    // Always release the button, no matter how many fingers are down by now
-    if (self.activeTouch && [touches containsObject:self.activeTouch]) {
-        [self sendActiveTouchForPhase:FWDTouchPhaseEnded];
-        self.activeTouch = nil;
-    }
+    [self.touchInput touchesEnded:touches withEvent:event];
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
-    [super touchesCancelled:touches withEvent:event];
-    if (self.activeTouch && [touches containsObject:self.activeTouch]) {
-        [self sendActiveTouchForPhase:FWDTouchPhaseCancelled];
-        self.activeTouch = nil;
-    }
+    [self.touchInput touchesCancelled:touches withEvent:event];
 }
 
 #pragma mark - Orientation
@@ -307,6 +259,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     }];
     [self.view insertSubview:cover belowSubview:self.spinner];
     self.cover = cover;
+    self.touchInput.enabled = NO;  // nobody can see what they would click
 }
 
 - (BOOL)videoFitsScreen {
@@ -329,6 +282,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     UIView *cover = self.cover;
     if (!cover) return;
     self.cover = nil;
+    self.touchInput.enabled = YES;
     [UIView animateWithDuration:kUncoverDuration
                      animations:^{ cover.alpha = 0; }
                      completion:^(BOOL finished) { [cover removeFromSuperview]; }];

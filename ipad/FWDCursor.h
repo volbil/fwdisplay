@@ -27,6 +27,10 @@ typedef void (^FWDCursorDisplayedHandler)(uint32_t index, NSTimeInterval totalTi
 // Call after the size of the superlayer has changed.
 - (void)updateLayout;
 
+// Hide the cursor until it moves away from this position, for scrolling with fingers:
+// the sender moves it below them.
+- (void)hideAt:(CGPoint)position;
+
 // Hide the cursor until the next position arrives.
 - (void)reset;
 

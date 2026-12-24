@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 
+@class FWDCursor;
 @class FWDFrameDecoder;
 @class FWDTCPServer;
 
@@ -10,6 +11,9 @@
 
 // Weak reference to the decoder, for the picture that is shown during a turn
 @property (nonatomic, weak) FWDFrameDecoder *decoder;
+
+// Weak reference to the mouse cursor, to hide it while scrolling
+@property (nonatomic, weak) FWDCursor *cursor;
 
 // Full-screen layer for the received frames. It covers the waiting label, which
 // shows whenever the layer is empty. May be updated from any thread.

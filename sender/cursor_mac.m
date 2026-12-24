@@ -8,7 +8,17 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 
+/* Whether any app has hidden the cursor. Deprecated, but there is no replacement. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static int is_visible(void) {
+    return CGCursorIsVisible();
+}
+#pragma clang diagnostic pop
+
 int cursor_position(double *x, double *y) {
+    if (!is_visible()) return -1;
+
     /* Global coordinates with the origin at the top left. NSEvent's have it at the
      * bottom left, and converting them needs NSScreen, which does not notice
      * display changes in a process without a run loop. */

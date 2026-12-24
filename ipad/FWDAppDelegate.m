@@ -28,6 +28,7 @@
     self.decoder = [[FWDFrameDecoder alloc] initWithLayer:self.viewController.frameLayer];
     self.viewController.decoder = self.decoder;
     self.cursor = [[FWDCursor alloc] initWithLayer:self.viewController.cursorLayer];
+    self.viewController.cursor = self.cursor;
     __weak FWDFrameDecoder *decoder = self.decoder;
     __weak FWDCursor *cursor = self.cursor;
     __weak FWDTCPServer *server = self.server;

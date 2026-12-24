@@ -1,6 +1,11 @@
 #import "FWDCursor.h"
 #import <QuartzCore/QuartzCore.h>
 
+// The sender takes a moment to move the cursor to where it was hidden
+static const NSTimeInterval kArrivalTime = 0.3;
+// Being this close to that place, in points, is not moving away from it
+static const CGFloat kSamePlace = 3;
+
 @implementation FWDCursor {
     dispatch_queue_t _queue;
 
@@ -11,6 +16,9 @@
     CGPoint _hotspot;
     CGPoint _position;
     BOOL _visible;
+    BOOL _hidden;               // by hideAt:
+    CGPoint _hiddenPosition;
+    NSTimeInterval _hiddenAt;
 
     // Guarded by @synchronized(self)
     BOOL _pending;
@@ -56,6 +64,15 @@
     });
 }
 
+- (void)hideAt:(CGPoint)position {
+    dispatch_async(_queue, ^{
+        self->_hidden = YES;
+        self->_hiddenPosition = position;
+        self->_hiddenAt = CACurrentMediaTime();
+        [self updateLayerWithImage:nil];
+    });
+}
+
 - (void)updateLayout {
     CGSize videoSize = _layer.superlayer.bounds.size;
     dispatch_async(_queue, ^{
@@ -78,6 +95,11 @@
         submittedAt = _pendingSubmittedAt;
         _pending = NO;
     }
+    if (_hidden && CACurrentMediaTime() - _hiddenAt > kArrivalTime &&
+        hypot((_position.x - _hiddenPosition.x) * _videoSize.width,
+              (_position.y - _hiddenPosition.y) * _videoSize.height) > kSamePlace) {
+        _hidden = NO;
+    }
     [self updateLayerWithImage:nil];
 
     FWDCursorDisplayedHandler handler = self.displayedHandler;
@@ -98,7 +120,7 @@
                               round(_position.y * video.height) - round(_hotspot.y * video.height),
                               round(_size.width * video.width),
                               round(_size.height * video.height));
-    _layer.hidden = !_visible;
+    _layer.hidden = !_visible || _hidden;
     [CATransaction commit];
     // This queue has no run loop to do it
     [CATransaction flush];
