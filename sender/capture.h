@@ -17,11 +17,21 @@ typedef struct {
     int      width;
     int      height;
     int      stride;     /* bytes per row */
+    double   captured_at; /* macOS only: when these pixels became available,
+                           * in seconds on the CLOCK_UPTIME_RAW clock */
 } capture_frame_t;
 
 /* Initialize capture for the given display index (0 = primary).
+ * fps is the highest rate at which new frames are wanted.
  * Returns 0 on success. */
-int capture_init(int display_index);
+int capture_init(int display_index, int fps);
+
+#ifdef __APPLE__
+/* Wait until the screen or the cursor on it has changed since the last
+ * capture_grab(), or until timeout_sec has passed.
+ * Returns 1 if something changed, 0 on timeout. */
+int capture_wait(double timeout_sec);
+#endif
 
 /* Grab one frame. Fills `frame` with a pointer to an internal buffer.
  * The buffer is valid until the next call to capture_grab().

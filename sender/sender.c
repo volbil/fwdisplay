@@ -13,6 +13,7 @@
 #ifdef __APPLE__
 #include "virtual_display.h"
 #include "touch.h"
+#include <pthread.h>
 #endif
 
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <signal.h>
+#include <time.h>
 
 #include <turbojpeg.h>
 
@@ -29,8 +31,8 @@
 #define usleep(us) Sleep((us) / 1000)
 #else
 #include <unistd.h>
-#include <sys/time.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #endif
 
 #define DEFAULT_PORT     8765
@@ -39,6 +41,14 @@
 #define DEFAULT_WIDTH    1024
 #define DEFAULT_HEIGHT   768
 #define DEFAULT_MONITOR  0
+
+#define REPORT_SEC       5.0  /* how often to print statistics */
+#ifdef __APPLE__
+#define KEEPALIVE_SEC    1.0  /* resend an unchanged screen this often; the iPad
+                               * drops the connection after 5 s of silence */
+#define MAX_IN_FLIGHT    2    /* frames sent but not yet received by the iPad:
+                               * one on its way and one ready to follow it */
+#endif
 
 static volatile int g_running = 1;
 static volatile mux_socket_t g_active_sock = MUX_INVALID_SOCKET;  /* for signal cleanup */
@@ -65,10 +75,12 @@ static double time_now(void) {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&cnt);
     return (double)cnt.QuadPart / (double)freq.QuadPart;
+#elif defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
 #else
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return tv.tv_sec + tv.tv_usec * 1e-6;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
 #endif
 }
 
@@ -92,6 +104,107 @@ static int send_frame(mux_socket_t sock, const unsigned char *jpeg, unsigned lon
     if (send_all_bytes(sock, jpeg, jpeg_size) < 0) return -1;
     return 0;
 }
+
+#ifdef __APPLE__
+
+/* ---------- frame confirmations ---------- */
+
+/* The iPad confirms each frame twice. "Received" limits how many frames can queue
+ * up on the way; from there the iPad skips to the newest one by itself.
+ * "Displayed" tells us how old the frame was by then. */
+
+#define SENT_RING 64
+
+static pthread_mutex_t s_ack_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_ack_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t s_sent;                      /* index of the last frame sent */
+static uint32_t s_received;                  /* index of the last one received */
+static double   s_captured_at[SENT_RING];    /* by frame index */
+
+typedef struct {
+    int    count;              /* frames displayed */
+    double delay, max_delay;   /* captured to displayed */
+    double ipad, decode;       /* part of it spent on the iPad */
+} delay_stats_t;
+
+static delay_stats_t s_delays;               /* since the last report */
+
+static void acks_reset(void) {
+    pthread_mutex_lock(&s_ack_lock);
+    s_sent = 0;
+    s_received = 0;
+    memset(&s_delays, 0, sizeof(s_delays));
+    pthread_mutex_unlock(&s_ack_lock);
+}
+
+/* Call before sending a frame: it can be confirmed before send() returns */
+static void acks_frame_sending(double captured_at) {
+    pthread_mutex_lock(&s_ack_lock);
+    s_sent++;
+    s_captured_at[s_sent % SENT_RING] = captured_at;
+    pthread_mutex_unlock(&s_ack_lock);
+}
+
+static void on_frame_ack(uint32_t index, int displayed,
+                         double decode_sec, double ipad_sec) {
+    pthread_mutex_lock(&s_ack_lock);
+    if (index > s_sent) {
+        /* not a frame we sent */
+    } else if (!displayed) {
+        if (index > s_received) s_received = index;
+        pthread_cond_signal(&s_ack_cond);
+    } else if (s_sent - index < SENT_RING) {
+        double delay = time_now() - s_captured_at[index % SENT_RING];
+        s_delays.count++;
+        s_delays.delay += delay;
+        if (delay > s_delays.max_delay) s_delays.max_delay = delay;
+        s_delays.ipad += ipad_sec;
+        s_delays.decode += decode_sec;
+    }
+    pthread_mutex_unlock(&s_ack_lock);
+}
+
+/* Wait until another frame may be sent, but not past `deadline`. Never waits if
+ * nothing has been confirmed yet: older iPad apps don't send confirmations. */
+static void acks_wait_for_room(double deadline) {
+    pthread_mutex_lock(&s_ack_lock);
+    while (g_running && s_received > 0 && s_sent - s_received >= MAX_IN_FLIGHT) {
+        double left = deadline - time_now();
+        if (left <= 0) break;
+        if (left > 0.1) left = 0.1;  /* to notice Ctrl-C */
+        struct timespec ts = { 0, (long)(left * 1e9) };
+        pthread_cond_timedwait_relative_np(&s_ack_cond, &s_ack_lock, &ts);
+    }
+    pthread_mutex_unlock(&s_ack_lock);
+}
+
+static delay_stats_t acks_take_stats(void) {
+    pthread_mutex_lock(&s_ack_lock);
+    delay_stats_t d = s_delays;
+    memset(&s_delays, 0, sizeof(s_delays));
+    pthread_mutex_unlock(&s_ack_lock);
+    return d;
+}
+
+#else
+
+/* Touches and confirmations are only used on macOS. Elsewhere they still have
+ * to be read, or they pile up until the iPad can't send any more. */
+static void discard_input(mux_socket_t sock) {
+    char buf[256];
+#ifdef _WIN32
+    u_long available = 0;
+    while (ioctlsocket(sock, FIONREAD, &available) == 0 && available > 0) {
+        if (recv(sock, buf, sizeof(buf), 0) <= 0) return;
+    }
+#else
+    while (recv(sock, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
+        /* keep reading */
+    }
+#endif
+}
+
+#endif /* __APPLE__ */
 
 /* ---------- JPEG encoding ---------- */
 
@@ -323,7 +436,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+#ifndef __APPLE__
     double frame_interval = 1.0 / fps;
+#endif
 
     /* Outer reconnect loop */
     while (g_running) {
@@ -417,7 +532,7 @@ int main(int argc, char **argv) {
         capture_display = (monitor >= 0) ? monitor : 0;
 #endif
 
-        if (capture_init(capture_display) < 0) {
+        if (capture_init(capture_display, fps) < 0) {
             fprintf(stderr, "[fwdisplay] ERROR: Failed to init screen capture\n");
 #ifdef __APPLE__
             if (use_virtual) vdisplay_destroy();
@@ -442,17 +557,34 @@ int main(int argc, char **argv) {
             } else {
                 touch_bounds = CGRectMake(0, 0, width, height);
             }
-            touch_start(sock, touch_bounds);
+            acks_reset();
+            touch_start(sock, touch_bounds, on_frame_ack);
         }
 #endif
 
         /* Inner streaming loop */
         uint64_t frame_count = 0;
-        double start_time = time_now();
+        uint64_t reported_count = 0;
+        double report_time = time_now();
+#ifdef __APPLE__
+        double last_send = time_now();
+#endif
         int backoff = 0;
 
         while (g_running) {
+#ifdef __APPLE__
+            /* Send as soon as something changes. Wait for the iPad first, so
+             * that what gets captured afterwards is as fresh as possible. */
+            double keepalive = last_send + KEEPALIVE_SEC;
+            acks_wait_for_room(keepalive);
+            while (g_running && !capture_wait(0.1) && time_now() < keepalive) {
+                /* keep waiting */
+            }
+            if (!g_running) break;
+#else
             double t0 = time_now();
+            discard_input(sock);
+#endif
 
             /* Capture screen */
             capture_frame_t frame;
@@ -470,20 +602,36 @@ int main(int argc, char **argv) {
             }
 
             /* Send frame */
+#ifdef __APPLE__
+            last_send = time_now();
+            acks_frame_sending(frame.captured_at);
+#endif
             if (send_frame(sock, enc.out_buf, enc.out_size) < 0) {
                 fprintf(stderr, "[fwdisplay] Connection lost\n");
                 break;
             }
 
             frame_count++;
-            if (frame_count % (uint64_t)(fps * 5) == 0) {
-                double elapsed = time_now() - start_time;
-                double actual_fps = frame_count / elapsed;
-                fprintf(stderr, "[fwdisplay] %llu frames | %.1f fps | %lu KB/frame\n",
-                        (unsigned long long)frame_count, actual_fps,
+            double elapsed = time_now() - report_time;
+            if (elapsed >= REPORT_SEC) {
+                fprintf(stderr, "[fwdisplay] %llu frames | %.1f fps | %lu KB/frame",
+                        (unsigned long long)frame_count,
+                        (frame_count - reported_count) / elapsed,
                         (unsigned long)(enc.out_size / 1024));
+#ifdef __APPLE__
+                delay_stats_t d = acks_take_stats();
+                if (d.count > 0) {
+                    fprintf(stderr, " | shown %.1f fps | delay %.0f ms (max %.0f), on iPad %.0f, decode %.0f",
+                            d.count / elapsed, d.delay / d.count * 1e3, d.max_delay * 1e3,
+                            d.ipad / d.count * 1e3, d.decode / d.count * 1e3);
+                }
+#endif
+                fprintf(stderr, "\n");
+                reported_count = frame_count;
+                report_time = time_now();
             }
 
+#ifndef __APPLE__
             /* Frame rate control: sleep for the bulk, spin-wait for precision */
             double target = t0 + frame_interval;
             double remaining = target - time_now();
@@ -493,6 +641,7 @@ int main(int argc, char **argv) {
             while (time_now() < target) {
                 /* spin */
             }
+#endif
 
             backoff = 0;
         }

@@ -8,7 +8,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 
-int cursor_get(cursor_info_t *info) {
+int cursor_position(double *x, double *y) {
     @autoreleasepool {
         /* Get cursor position (global screen coords, origin bottom-left) */
         NSPoint mouse_loc = [NSEvent mouseLocation];
@@ -16,10 +16,16 @@ int cursor_get(cursor_info_t *info) {
         /* Convert to top-left origin for CoreGraphics coordinate space */
         NSScreen *mainScreen = [NSScreen screens].firstObject;
         if (!mainScreen) return -1;
-        double screen_height = mainScreen.frame.size.height;
 
-        info->cursor_x = mouse_loc.x;
-        info->cursor_y = screen_height - mouse_loc.y;
+        *x = mouse_loc.x;
+        *y = mainScreen.frame.size.height - mouse_loc.y;
+        return 0;
+    }
+}
+
+int cursor_get(cursor_info_t *info) {
+    @autoreleasepool {
+        if (cursor_position(&info->cursor_x, &info->cursor_y) != 0) return -1;
 
         /* Get current cursor image */
         NSCursor *cursor = [NSCursor currentSystemCursor];

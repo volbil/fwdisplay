@@ -2,7 +2,8 @@
  * capture_mac.m — macOS screen capture via ScreenCaptureKit
  *
  * Uses SCStream (macOS 12.3+) for high-fps capture.
- * Frames are delivered asynchronously; capture_grab() returns the latest.
+ * Frames are delivered asynchronously; capture_wait() waits for a change and
+ * capture_grab() returns the latest.
  * Cursor composited via AppKit NSCursor (see cursor_mac.m).
  * Requires Screen Recording permission in System Settings.
  */
@@ -22,6 +23,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <time.h>
 
 /* ---------- State ---------- */
 
@@ -38,10 +40,28 @@ static int               s_stride;
 static uint8_t          *s_back_buffer;  /* written by callback */
 static uint8_t          *s_cursor_buf;   /* copy with cursor composited */
 static pthread_mutex_t   s_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile int      s_frame_ready;
+static pthread_cond_t    s_frame_cond = PTHREAD_COND_INITIALIZER;
+static int               s_frame_ready;
+static double            s_frame_time;   /* when the latest frame arrived */
+
+/* The fields below are only used by the thread that calls capture_*() */
+static double            s_frame_interval;
+static double            s_cursor_tick;  /* when the cursor was last checked */
+
+static struct {
+    int      visible;    /* on the captured display */
+    int      x, y;       /* top-left corner in frame pixels */
+    int      width, height;
+    uint8_t *pixels;
+} s_cursor;              /* cursor to draw on the next frame */
 
 static SCStream         *s_stream;
 static dispatch_queue_t  s_capture_queue;
+
+/* Same clock as time_now() in sender.c */
+static double now_sec(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
 
 /* ---------- SCStreamOutput delegate ---------- */
 
@@ -92,6 +112,8 @@ static dispatch_queue_t  s_capture_queue;
         }
 
         s_frame_ready = 1;
+        s_frame_time = now_sec();
+        pthread_cond_signal(&s_frame_cond);
         pthread_mutex_unlock(&s_lock);
     }
 
@@ -102,33 +124,62 @@ static dispatch_queue_t  s_capture_queue;
 
 static FWDCaptureDelegate *s_delegate;
 
-/* ---------- Alpha-blend cursor onto framebuffer ---------- */
+/* ---------- Cursor ---------- */
 
-static void draw_cursor(uint8_t *buf, int buf_w, int buf_h) {
-    cursor_info_t ci;
-    if (cursor_get(&ci) != 0) return;
-
-    double cx = ci.cursor_x;
-    double cy = ci.cursor_y;
+static int on_display(double x, double y) {
     CGRect db = s_display_bounds;
-    if (cx < db.origin.x || cx >= db.origin.x + db.size.width ||
-        cy < db.origin.y || cy >= db.origin.y + db.size.height) {
-        free(ci.pixels);
-        return;
+    return x >= db.origin.x && x < db.origin.x + db.size.width &&
+           y >= db.origin.y && y < db.origin.y + db.size.height;
+}
+
+/* Update s_cursor. Returns 1 if it now looks different on this display. */
+static int cursor_refresh(void) {
+    double x, y;
+    cursor_info_t ci;
+
+    /* Check the position first: the image is not needed on other displays */
+    int visible = cursor_position(&x, &y) == 0 && on_display(x, y) &&
+                  cursor_get(&ci) == 0;
+    if (!visible) {
+        int changed = s_cursor.visible;
+        s_cursor.visible = 0;
+        return changed;
     }
 
-    int px = (int)((cx - db.origin.x) * s_scale) - ci.hotspot_x;
-    int py = (int)((cy - db.origin.y) * s_scale) - ci.hotspot_y;
+    CGPoint origin = s_display_bounds.origin;
+    int px = (int)((ci.cursor_x - origin.x) * s_scale) - ci.hotspot_x;
+    int py = (int)((ci.cursor_y - origin.y) * s_scale) - ci.hotspot_y;
 
-    for (int row = 0; row < ci.height; row++) {
-        int dy = py + row;
+    int same_image = s_cursor.pixels &&
+                     s_cursor.width == ci.width && s_cursor.height == ci.height &&
+                     memcmp(s_cursor.pixels, ci.pixels,
+                            (size_t)ci.width * ci.height * 4) == 0;
+    int changed = !s_cursor.visible || !same_image ||
+                  s_cursor.x != px || s_cursor.y != py;
+
+    free(s_cursor.pixels);
+    s_cursor.visible = 1;
+    s_cursor.x = px;
+    s_cursor.y = py;
+    s_cursor.width = ci.width;
+    s_cursor.height = ci.height;
+    s_cursor.pixels = ci.pixels;
+    return changed;
+}
+
+/* Alpha-blend s_cursor onto the framebuffer */
+static void draw_cursor(uint8_t *buf, int buf_w, int buf_h) {
+    if (!s_cursor.visible) return;
+
+    for (int row = 0; row < s_cursor.height; row++) {
+        int dy = s_cursor.y + row;
         if (dy < 0 || dy >= buf_h) continue;
 
-        uint8_t *srow = ci.pixels + row * ci.width * 4;
+        uint8_t *srow = s_cursor.pixels + row * s_cursor.width * 4;
         uint8_t *drow = buf + dy * buf_w * 4;
 
-        for (int col = 0; col < ci.width; col++) {
-            int dx = px + col;
+        for (int col = 0; col < s_cursor.width; col++) {
+            int dx = s_cursor.x + col;
             if (dx < 0 || dx >= buf_w) continue;
 
             uint8_t *sp = srow + col * 4;
@@ -147,13 +198,14 @@ static void draw_cursor(uint8_t *buf, int buf_w, int buf_h) {
             }
         }
     }
-    free(ci.pixels);
 }
 
 /* ---------- Public interface ---------- */
 
-int capture_init(int display_index) {
+int capture_init(int display_index, int fps) {
     @autoreleasepool {
+        s_frame_interval = 1.0 / fps;
+
         /* Find the target display */
         uint32_t max_displays = 16;
         CGDirectDisplayID displays[16];
@@ -225,7 +277,7 @@ int capture_init(int display_index) {
         SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
         config.width = s_pixel_width;
         config.height = s_pixel_height;
-        config.minimumFrameInterval = CMTimeMake(1, 60);
+        config.minimumFrameInterval = CMTimeMake(1, fps);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         config.showsCursor = NO;  /* we composite cursor ourselves */
         config.queueDepth = 3;
@@ -270,10 +322,47 @@ int capture_init(int display_index) {
     }
 }
 
+int capture_wait(double timeout_sec) {
+    double deadline = now_sec() + timeout_sec;
+
+    pthread_mutex_lock(&s_lock);
+    while (!s_frame_ready) {
+        double now = now_sec();
+        if (now >= deadline) break;
+
+        /* We draw the cursor ourselves, so moving it does not produce a frame
+         * and has to be checked for. While frames keep arriving they carry the
+         * cursor along: only check once the next one is overdue. */
+        double tick = s_cursor_tick + s_frame_interval;
+        double overdue = s_frame_time + 1.5 * s_frame_interval;
+        if (tick < overdue) tick = overdue;
+
+        if (now >= tick) {
+            /* Step from the planned time, so late wakeups don't add up */
+            s_cursor_tick = (now - tick < s_frame_interval) ? tick : now;
+            pthread_mutex_unlock(&s_lock);
+            if (cursor_refresh()) return 1;
+            pthread_mutex_lock(&s_lock);
+            continue;
+        }
+
+        double wait = (tick < deadline ? tick : deadline) - now;
+        struct timespec ts;
+        ts.tv_sec = (time_t)wait;
+        ts.tv_nsec = (long)((wait - ts.tv_sec) * 1e9);
+        pthread_cond_timedwait_relative_np(&s_frame_cond, &s_lock, &ts);
+    }
+    int ready = s_frame_ready;
+    pthread_mutex_unlock(&s_lock);
+    return ready;
+}
+
 int capture_grab(capture_frame_t *frame) {
     /* Swap back buffer → front buffer if a new frame is ready */
     pthread_mutex_lock(&s_lock);
+    double captured_at = now_sec();
     if (s_frame_ready) {
+        captured_at = s_frame_time;
         uint8_t *tmp = s_buffer;
         s_buffer = s_back_buffer;
         s_back_buffer = tmp;
@@ -293,12 +382,14 @@ int capture_grab(capture_frame_t *frame) {
     pthread_mutex_unlock(&s_lock);
 
     /* Composite cursor onto the copy */
+    cursor_refresh();
     draw_cursor(s_cursor_buf, w, h);
 
     frame->pixels = s_cursor_buf;
     frame->width  = w;
     frame->height = h;
     frame->stride = st;
+    frame->captured_at = captured_at;
     return 0;
 }
 
@@ -324,6 +415,11 @@ void capture_cleanup(void) {
         s_cursor_buf = NULL;
         s_buffer_size = 0;
         s_frame_ready = 0;
+        s_frame_time = 0;
+
+        free(s_cursor.pixels);
+        memset(&s_cursor, 0, sizeof(s_cursor));
+        s_cursor_tick = 0;
     }
 }
 

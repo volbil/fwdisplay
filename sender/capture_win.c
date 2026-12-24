@@ -158,7 +158,9 @@ int capture_find_virtual_display(void) {
     return -1;
 }
 
-int capture_init(int display_index) {
+int capture_init(int display_index, int fps) {
+    (void)fps; /* polled by the caller */
+
     /* Enumerate monitors */
     s_monitor_count = 0;
     EnumDisplayMonitors(NULL, NULL, monitor_enum_cb, 0);

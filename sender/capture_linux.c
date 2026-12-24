@@ -25,7 +25,8 @@ static int               s_width;
 static int               s_height;
 static uint8_t          *s_buffer;
 
-int capture_init(int display_index) {
+int capture_init(int display_index, int fps) {
+    (void)fps; /* polled by the caller */
     s_display = XOpenDisplay(NULL);
     if (!s_display) {
         fprintf(stderr, "[fwdisplay] Cannot open X display\n");

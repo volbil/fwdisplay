@@ -1,6 +1,7 @@
 #import "FWDTCPServer.h"
 #import <sys/socket.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
 #import <unistd.h>
 #import <signal.h>
 
@@ -12,11 +13,27 @@
 // iPad → Sender (touch events):
 //   [ 1 byte: msg type 0x01 ][ 1 byte: phase ][ 4 bytes: float BE x ][ 4 bytes: float BE y ]
 //
+// iPad → Sender (frame confirmations):
+//   [ 1 byte: msg type 0x02 ][ 1 byte: stage ][ 4 bytes: uint32 BE frame index ]
+//   [ 2 bytes: uint16 BE decode time ][ 2 bytes: uint16 BE received-to-displayed time ]
+//   stage: 0=received, 1=displayed (frames replaced by a newer one never are)
+//   Times are in units of 0.1 ms and only set once displayed.
+//   Frames are counted from 1 on each connection.
+//
 // Both directions use the same full-duplex TCP connection.
 
-static const size_t kHeaderSize = 4;
+enum {
+    kHeaderSize  = 4,
+    kMessageSize = 10,   // every iPad → Sender message
+};
 static const uint32_t kMaxFrameSize = 8 * 1024 * 1024;
 static const uint8_t kMsgTypeTouch = 0x01;
+static const uint8_t kMsgTypeFrame = 0x02;
+
+enum {
+    FWDFrameStageReceived  = 0,
+    FWDFrameStageDisplayed = 1,
+};
 
 @interface FWDTCPServer ()
 @property (nonatomic, assign) uint16_t port;
@@ -26,9 +43,6 @@ static const uint8_t kMsgTypeTouch = 0x01;
 @property (nonatomic, strong) dispatch_queue_t acceptQueue;
 @property (nonatomic, strong) dispatch_queue_t readQueue;
 @property (nonatomic, strong) dispatch_queue_t writeQueue;
-// Reusable receive buffer to avoid repeated allocation
-@property (nonatomic, assign) uint8_t *recvBuffer;
-@property (nonatomic, assign) uint32_t recvBufferSize;
 @end
 
 @implementation FWDTCPServer
@@ -42,18 +56,11 @@ static const uint8_t kMsgTypeTouch = 0x01;
         _acceptQueue = dispatch_queue_create("com.fwdisplay.accept", DISPATCH_QUEUE_SERIAL);
         _readQueue   = dispatch_queue_create("com.fwdisplay.read",   DISPATCH_QUEUE_SERIAL);
         _writeQueue  = dispatch_queue_create("com.fwdisplay.write",  DISPATCH_QUEUE_SERIAL);
-        // Pre-allocate 256 KB receive buffer (grows if needed)
-        _recvBufferSize = 256 * 1024;
-        _recvBuffer = (uint8_t *)malloc(_recvBufferSize);
 
         // Ignore SIGPIPE — we handle send() errors via return codes
         signal(SIGPIPE, SIG_IGN);
     }
     return self;
-}
-
-- (void)dealloc {
-    free(_recvBuffer);
 }
 
 - (void)start {
@@ -124,6 +131,10 @@ static const uint8_t kMsgTypeTouch = 0x01;
         tv.tv_usec = 0;
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+        // Touches and confirmations are tiny; send each one right away
+        int noDelay = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+
         // Read loop runs synchronously on readQueue; blocks until disconnect
         dispatch_sync(self.readQueue, ^{
             [self runReadLoopOnSocket:cfd];
@@ -148,6 +159,7 @@ static const uint8_t kMsgTypeTouch = 0x01;
 
 - (void)runReadLoopOnSocket:(int)fd {
     uint8_t header[kHeaderSize];
+    uint32_t frameIndex = 0;
 
     while (self.running) {
         @autoreleasepool {
@@ -166,57 +178,96 @@ static const uint8_t kMsgTypeTouch = 0x01;
                 break;
             }
 
-            // Grow reusable buffer if needed
-            if (frameLen > self.recvBufferSize) {
-                free(self.recvBuffer);
-                self.recvBufferSize = frameLen;
-                self.recvBuffer = (uint8_t *)malloc(frameLen);
-                if (!self.recvBuffer) {
-                    NSLog(@"[FWDisplay] malloc failed for %u bytes", frameLen);
-                    break;
-                }
+            // 2. Read frame body. Each frame gets its own buffer because it is
+            //    decoded on another queue while the next one is being received.
+            uint8_t *body = (uint8_t *)malloc(frameLen);
+            if (!body) {
+                NSLog(@"[FWDisplay] malloc failed for %u bytes", frameLen);
+                break;
             }
-
-            // 2. Read frame body into reusable buffer
-            if (![self readExact:fd buffer:self.recvBuffer length:frameLen]) {
+            if (![self readExact:fd buffer:body length:frameLen]) {
+                free(body);
                 break;
             }
 
-            // 3. Deliver to handler — wrap in NSData (no copy, just pointer)
-            NSData *frame = [NSData dataWithBytesNoCopy:self.recvBuffer
+            frameIndex++;
+            [self sendFrameStage:FWDFrameStageReceived index:frameIndex decodeTime:0 totalTime:0];
+
+            // 3. Deliver to handler — NSData takes ownership of the buffer
+            NSData *frame = [NSData dataWithBytesNoCopy:body
                                                  length:frameLen
-                                           freeWhenDone:NO];
+                                           freeWhenDone:YES];
             FWDFrameHandler handler = self.frameHandler;
             if (handler) {
-                handler(frame);
+                handler(frame, frameIndex);
             }
         }
     }
 }
 
-#pragma mark - Touch event sending
+#pragma mark - Sending to the sender
 
 - (void)sendTouchWithPhase:(uint8_t)phase x:(float)x y:(float)y {
+    // Pack: [type 1B][phase 1B][x 4B float BE][y 4B float BE]
+    uint8_t buf[kMessageSize];
+    buf[0] = kMsgTypeTouch;
+    buf[1] = phase;
+
+    // Float to big-endian bytes
+    uint32_t fx, fy;
+    memcpy(&fx, &x, 4);
+    memcpy(&fy, &y, 4);
+    fx = htonl(fx);
+    fy = htonl(fy);
+    memcpy(&buf[2], &fx, 4);
+    memcpy(&buf[6], &fy, 4);
+
+    [self sendMessage:[NSData dataWithBytes:buf length:sizeof(buf)]];
+}
+
+// Seconds to 0.1 ms units, limited to what fits in the message
+static uint16_t FWDTenthsOfMs(NSTimeInterval seconds) {
+    double units = seconds * 10000.0;
+    if (units < 0) return 0;
+    if (units > UINT16_MAX) return UINT16_MAX;
+    return (uint16_t)units;
+}
+
+- (void)sendDisplayedFrame:(uint32_t)frameIndex
+                decodeTime:(NSTimeInterval)decodeTime
+                 totalTime:(NSTimeInterval)totalTime {
+    [self sendFrameStage:FWDFrameStageDisplayed
+                   index:frameIndex
+              decodeTime:decodeTime
+               totalTime:totalTime];
+}
+
+- (void)sendFrameStage:(uint8_t)stage
+                 index:(uint32_t)frameIndex
+            decodeTime:(NSTimeInterval)decodeTime
+             totalTime:(NSTimeInterval)totalTime {
+    // Pack: [type 1B][stage 1B][index 4B BE][decode 2B BE][total 2B BE]
+    uint8_t buf[kMessageSize];
+    buf[0] = kMsgTypeFrame;
+    buf[1] = stage;
+
+    uint32_t index = htonl(frameIndex);
+    uint16_t decode = htons(FWDTenthsOfMs(decodeTime));
+    uint16_t total = htons(FWDTenthsOfMs(totalTime));
+    memcpy(&buf[2], &index, 4);
+    memcpy(&buf[6], &decode, 2);
+    memcpy(&buf[8], &total, 2);
+
+    [self sendMessage:[NSData dataWithBytes:buf length:sizeof(buf)]];
+}
+
+- (void)sendMessage:(NSData *)message {
     dispatch_async(self.writeQueue, ^{
         int fd = self.clientFd;
         if (fd < 0) return;
 
-        // Pack: [type 1B][phase 1B][x 4B float BE][y 4B float BE] = 10 bytes
-        uint8_t buf[10];
-        buf[0] = kMsgTypeTouch;
-        buf[1] = phase;
-
-        // Float to big-endian bytes
-        uint32_t fx, fy;
-        memcpy(&fx, &x, 4);
-        memcpy(&fy, &y, 4);
-        fx = htonl(fx);
-        fy = htonl(fy);
-        memcpy(&buf[2], &fx, 4);
-        memcpy(&buf[6], &fy, 4);
-
-        size_t remaining = 10;
-        uint8_t *ptr = buf;
+        size_t remaining = message.length;
+        const uint8_t *ptr = (const uint8_t *)message.bytes;
         while (remaining > 0) {
             ssize_t n = send(fd, ptr, remaining, 0);
             if (n <= 0) break;

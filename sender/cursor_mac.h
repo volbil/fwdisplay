@@ -17,6 +17,10 @@ typedef struct {
     double   cursor_y;
 } cursor_info_t;
 
+/* Get current cursor position only, which is much cheaper than cursor_get().
+ * Returns 0 on success. */
+int cursor_position(double *x, double *y);
+
 /* Get current cursor image and position. Returns 0 on success.
  * Caller must free(info->pixels) after use. */
 int cursor_get(cursor_info_t *info);

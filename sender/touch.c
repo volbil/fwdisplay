@@ -1,5 +1,6 @@
 /*
  * touch.c — read touch events from iPad and simulate mouse input
+ *           (also reads frame confirmations, which share the connection)
  *
  * Left click:       single-finger tap
  * Right click:      two-finger tap (phase=4 from iPad)
@@ -16,8 +17,9 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 
-#define TOUCH_MSG_TYPE  0x01
-#define TOUCH_MSG_SIZE  10
+#define MSG_TYPE_TOUCH  0x01
+#define MSG_TYPE_FRAME  0x02
+#define MSG_SIZE        10
 
 enum {
     PHASE_BEGAN      = 0,
@@ -31,6 +33,7 @@ static pthread_t s_thread;
 static volatile int s_running;
 static mux_socket_t s_sock;
 static CGRect s_bounds;
+static frame_ack_fn s_on_ack;
 static int s_mouse_down;
 
 static int recv_all(mux_socket_t sock, void *buf, size_t len) {
@@ -51,6 +54,19 @@ static float decode_be_float(const uint8_t *p) {
     float f;
     memcpy(&f, &bits, 4);
     return f;
+}
+
+static uint32_t decode_be32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return ntohl(v);
+}
+
+/* uint16 BE in units of 0.1 ms, to seconds */
+static double decode_be_time(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return ntohs(v) * 1e-4;
 }
 
 static void post_mouse_event(CGEventType type, CGPoint pos, CGMouseButton button) {
@@ -106,19 +122,24 @@ static void handle_touch(uint8_t phase, float nx, float ny) {
 
 static void *touch_thread(void *arg) {
     (void)arg;
-    uint8_t buf[TOUCH_MSG_SIZE];
+    uint8_t buf[MSG_SIZE];
 
     fprintf(stderr, "[fwdisplay] Touch input active (two-finger tap = right click)\n");
 
     while (s_running) {
-        if (recv_all(s_sock, buf, TOUCH_MSG_SIZE) < 0) {
+        if (recv_all(s_sock, buf, MSG_SIZE) < 0) {
             if (s_running) {
                 fprintf(stderr, "[fwdisplay] Touch reader: connection closed\n");
             }
             break;
         }
 
-        if (buf[0] != TOUCH_MSG_TYPE) continue;
+        if (buf[0] == MSG_TYPE_FRAME) {
+            s_on_ack(decode_be32(&buf[2]), buf[1] == 1,
+                     decode_be_time(&buf[6]), decode_be_time(&buf[8]));
+            continue;
+        }
+        if (buf[0] != MSG_TYPE_TOUCH) continue;
 
         uint8_t phase = buf[1];
         float x = decode_be_float(&buf[2]);
@@ -130,9 +151,10 @@ static void *touch_thread(void *arg) {
     return NULL;
 }
 
-void touch_start(mux_socket_t sock, CGRect display_bounds) {
+void touch_start(mux_socket_t sock, CGRect display_bounds, frame_ack_fn on_ack) {
     s_sock = sock;
     s_bounds = display_bounds;
+    s_on_ack = on_ack;
     s_mouse_down = 0;
     s_running = 1;
     pthread_create(&s_thread, NULL, touch_thread, NULL);

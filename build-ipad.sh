@@ -14,7 +14,7 @@ cd "$(dirname "$0")/ipad"
 
 echo "[build] Building FWDisplay iPad app..."
 make clean 2>/dev/null || true
-make package
+make package FINALPACKAGE=1   # optimized build; plain "make package" is -O0
 
 # Find the latest .deb
 DEB=$(ls -t packages/*.deb 2>/dev/null | head -1)
