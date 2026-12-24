@@ -2,10 +2,12 @@
 #import "FWDViewController.h"
 #import "FWDTCPServer.h"
 #import "FWDFrameDecoder.h"
+#import "FWDPicture.h"
 #import "FWDCursor.h"
 
 @interface FWDAppDelegate ()
 @property (nonatomic, strong) FWDFrameDecoder *decoder;
+@property (nonatomic, strong) FWDPicture *picture;
 @property (nonatomic, strong) FWDCursor *cursor;
 @end
 
@@ -26,16 +28,24 @@
     self.viewController.server = self.server;
 
     self.decoder = [[FWDFrameDecoder alloc] initWithLayer:self.viewController.frameLayer];
-    self.viewController.decoder = self.decoder;
+    self.picture = [[FWDPicture alloc] initWithDecoder:self.decoder];
+    self.viewController.picture = self.picture;
     self.cursor = [[FWDCursor alloc] initWithLayer:self.viewController.cursorLayer];
     self.viewController.cursor = self.cursor;
     __weak FWDFrameDecoder *decoder = self.decoder;
+    __weak FWDPicture *picture = self.picture;
     __weak FWDCursor *cursor = self.cursor;
     __weak FWDTCPServer *server = self.server;
 
     self.server.frameHandler = ^(NSData *jpegData, uint32_t frameIndex) {
         [decoder submitFrame:jpegData index:frameIndex];
     };
+
+    if ([FWDPicture isSupported]) {
+        self.server.updateHandler = ^BOOL(uint8_t type, NSData *data, uint32_t frameIndex) {
+            return [picture handleMessage:type data:data index:frameIndex];
+        };
+    }
 
     self.decoder.displayedHandler = ^(uint32_t frameIndex,
                                       NSTimeInterval decodeTime, NSTimeInterval totalTime) {
@@ -67,14 +77,14 @@
     };
 
     self.server.sleepHandler = ^(BOOL asleep) {
-        if (asleep) [decoder reset];
+        if (asleep) [picture reset];
         dispatch_async(dispatch_get_main_queue(), ^{
             viewController.senderAsleep = asleep;
         });
     };
 
     self.server.disconnectHandler = ^{
-        [decoder reset];
+        [picture reset];
         [cursor reset];
         dispatch_async(dispatch_get_main_queue(), ^{
             [viewController senderDisconnected];

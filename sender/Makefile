@@ -7,7 +7,7 @@ COMMON_SRC = sender.c usbmux.c
 UNAME := $(shell uname -s)
 
 ifeq ($(UNAME),Darwin)
-    PLATFORM_SRC = touch.c cursor_stream.c
+    PLATFORM_SRC = touch.c cursor_stream.c lossless.c
     OBJC_SRC     = capture_mac.m virtual_display.m cursor_mac.m
     CFLAGS  = -O2 -Wall -Wextra
     OBJCFLAGS = -O2 -Wall -fobjc-arc
@@ -18,6 +18,12 @@ ifeq ($(UNAME),Darwin)
     ifeq ($(JPEG_LDFLAGS),)
         JPEG_CFLAGS  = -I/opt/homebrew/include -I/usr/local/include
         JPEG_LDFLAGS = -L/opt/homebrew/lib -L/usr/local/lib -lturbojpeg
+    endif
+    LZ4_CFLAGS  := $(shell pkg-config --cflags liblz4 2>/dev/null)
+    LZ4_LDFLAGS := $(shell pkg-config --libs liblz4 2>/dev/null)
+    ifeq ($(LZ4_LDFLAGS),)
+        LZ4_CFLAGS  = -I/opt/homebrew/include -I/usr/local/include
+        LZ4_LDFLAGS = -L/opt/homebrew/lib -L/usr/local/lib -llz4
     endif
 else ifeq ($(UNAME),Linux)
     PLATFORM_SRC = capture_linux.c
@@ -50,10 +56,10 @@ CC ?= cc
 all: $(TARGET)
 
 $(TARGET): $(ALL_OBJS)
-	$(CC) $(ALL_OBJS) -o $@ $(LDFLAGS) $(JPEG_LDFLAGS)
+	$(CC) $(ALL_OBJS) -o $@ $(LDFLAGS) $(JPEG_LDFLAGS) $(LZ4_LDFLAGS)
 
 %.o: %.c
-	$(CC) $(CFLAGS) $(JPEG_CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(JPEG_CFLAGS) $(LZ4_CFLAGS) -c $< -o $@
 
 %.o: %.m
 	$(CC) $(OBJCFLAGS) -c $< -o $@

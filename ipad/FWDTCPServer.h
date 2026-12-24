@@ -6,6 +6,11 @@
 // frameIndex counts frames on the current connection, starting at 1.
 typedef void (^FWDFrameHandler)(NSData *jpegData, uint32_t frameIndex);
 
+// Called on a background queue with each message that changes a part of the picture, one
+// after the other. Return NO to drop the connection. frameIndex is set for "show".
+// Without this handler, the sender only sends frames.
+typedef BOOL (^FWDUpdateHandler)(uint8_t type, NSData *data, uint32_t frameIndex);
+
 // Called on a background queue when the mouse cursor looks different or has moved.
 // Positions and sizes are fractions of the screen. index counts positions on the
 // current connection, starting at 1.
@@ -22,6 +27,7 @@ typedef void (^FWDDisconnectHandler)(void);
 @interface FWDTCPServer : NSObject
 
 @property (nonatomic, copy) FWDFrameHandler frameHandler;
+@property (nonatomic, copy) FWDUpdateHandler updateHandler;
 @property (nonatomic, copy) FWDCursorImageHandler cursorImageHandler;
 @property (nonatomic, copy) FWDCursorMoveHandler cursorMoveHandler;
 @property (nonatomic, copy) FWDSleepHandler sleepHandler;

@@ -14,6 +14,8 @@
 #include "virtual_display.h"
 #include "touch.h"
 #include "cursor_stream.h"
+#include "lossless.h"
+#include <math.h>
 #include <pthread.h>
 #endif
 
@@ -100,21 +102,6 @@ static double time_now(void) {
 static pthread_mutex_t s_send_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
-static int send_frame(mux_socket_t sock, const unsigned char *jpeg, unsigned long jpeg_size) {
-    /* Wire format: [4-byte BE length][JPEG data]. The first byte of the length is
-     * always 0: that sets frames apart from the messages in cursor_stream.h. */
-    uint32_t hdr = htonl((uint32_t)jpeg_size);
-#ifdef __APPLE__
-    pthread_mutex_lock(&s_send_lock);
-#endif
-    int rc = mux_send_all(sock, &hdr, 4);
-    if (rc == 0) rc = mux_send_all(sock, jpeg, jpeg_size);
-#ifdef __APPLE__
-    pthread_mutex_unlock(&s_send_lock);
-#endif
-    return rc;
-}
-
 #ifdef __APPLE__
 
 /* ---------- frame confirmations ---------- */
@@ -147,7 +134,8 @@ static void acks_reset(void) {
     pthread_mutex_unlock(&s_ack_lock);
 }
 
-/* Call before sending a frame: it can be confirmed before send() returns */
+/* Call before sending a frame: it can be confirmed before send() returns. captured_at is
+ * 0 if nothing has changed, then it does not count as shown in the statistics. */
 static void acks_frame_sending(double captured_at) {
     pthread_mutex_lock(&s_ack_lock);
     s_sent++;
@@ -167,8 +155,9 @@ static void on_ack(uint32_t index, int stage, double decode_sec, double ipad_sec
     } else if (stage == ACK_FRAME_RECEIVED) {
         if (index > s_received) s_received = index;
         pthread_cond_signal(&s_ack_cond);
-    } else if (s_sent - index < SENT_RING) {
-        double delay = time_now() - s_captured_at[index % SENT_RING];
+    } else if (s_sent - index < SENT_RING && s_captured_at[index % SENT_RING] > 0) {
+        double captured_at = s_captured_at[index % SENT_RING];
+        double delay = time_now() - captured_at;
         s_delays.count++;
         s_delays.delay += delay;
         if (delay > s_delays.max_delay) s_delays.max_delay = delay;
@@ -204,11 +193,16 @@ static delay_stats_t acks_take_stats(void) {
 
 /* The cursor is part of the frames until the iPad says it can draw it by itself */
 static volatile int s_ipad_draws_cursor;
+/* Whether to send only what has changed, see lossless.h. Older iPad apps can't show it. */
+static volatile int s_ipad_takes_tiles;
 
-static void on_cursor_support(mux_socket_t sock, CGDirectDisplayID display) {
-    cursor_stream_start(sock, &s_send_lock, display);
-    s_ipad_draws_cursor = 1;
-    capture_draw_cursor(0);
+static void on_features(mux_socket_t sock, CGDirectDisplayID display, int features) {
+    s_ipad_takes_tiles = (features & FEATURE_TILES) != 0;
+    if (features & FEATURE_CURSOR) {
+        cursor_stream_start(sock, &s_send_lock, display);
+        s_ipad_draws_cursor = 1;
+        capture_draw_cursor(0);
+    }
 }
 
 /* ---------- orientation ---------- */
@@ -381,23 +375,23 @@ static void scale_bgra(const uint8_t *src, int sw, int sh, int sstride,
     }
 }
 
+/* Scale a frame to the target size if it has another one. Returns the pixels. */
+static const uint8_t *encoder_scale(encoder_t *enc, const capture_frame_t *frame, int *stride) {
+    if (frame->width == enc->target_width && frame->height == enc->target_height) {
+        *stride = frame->stride;
+        return frame->pixels;
+    }
+    if (!enc->scale_buf) {
+        enc->scale_buf = (unsigned char *)malloc(enc->target_width * enc->target_height * 4);
+    }
+    scale_bgra(frame->pixels, frame->width, frame->height, frame->stride,
+               enc->scale_buf, enc->target_width, enc->target_height);
+    *stride = enc->target_width * 4;
+    return enc->scale_buf;
+}
+
 static int encoder_encode(encoder_t *enc,
                            const uint8_t *bgra, int width, int height, int stride) {
-    const uint8_t *src = bgra;
-    int src_w = width, src_h = height, src_stride = stride;
-
-    /* Downscale if needed */
-    if (width != enc->target_width || height != enc->target_height) {
-        if (!enc->scale_buf) {
-            enc->scale_buf = (unsigned char *)malloc(enc->target_width * enc->target_height * 4);
-        }
-        scale_bgra(bgra, width, height, stride,
-                   enc->scale_buf, enc->target_width, enc->target_height);
-        src = enc->scale_buf;
-        src_w = enc->target_width;
-        src_h = enc->target_height;
-        src_stride = enc->target_width * 4;
-    }
 
     /* Let turbojpeg manage the output buffer (it allocates/reallocs as needed) */
     if (enc->out_buf) {
@@ -407,7 +401,7 @@ static int encoder_encode(encoder_t *enc,
     enc->out_size = 0;
 
     int rc = tjCompress2(enc->handle,
-                         src, src_w, src_stride, src_h,
+                         bgra, width, stride, height,
                          TJPF_BGRA,
                          &enc->out_buf, &enc->out_size,
                          JPEG_SAMPLING, enc->quality,
@@ -421,6 +415,88 @@ static void encoder_cleanup(encoder_t *enc) {
     free(enc->scale_buf);
     memset(enc, 0, sizeof(*enc));
 }
+
+/* ---------- sending whole pictures ---------- */
+
+static int send_frame(mux_socket_t sock, const unsigned char *jpeg, unsigned long jpeg_size) {
+    /* Wire format: [4-byte BE length][JPEG data]. The first byte of the length is
+     * always 0: that sets frames apart from the messages in cursor_stream.h. */
+    uint32_t hdr = htonl((uint32_t)jpeg_size);
+#ifdef __APPLE__
+    pthread_mutex_lock(&s_send_lock);
+#endif
+    int rc = mux_send_all(sock, &hdr, 4);
+    if (rc == 0) rc = mux_send_all(sock, jpeg, jpeg_size);
+#ifdef __APPLE__
+    pthread_mutex_unlock(&s_send_lock);
+#endif
+    return rc;
+}
+
+/* Returns 1, or -1 if sending failed. Adds the size to `bytes`. */
+static int send_jpeg(mux_socket_t sock, encoder_t *enc, const uint8_t *pixels, int stride,
+                     double captured_at, size_t *bytes) {
+    if (encoder_encode(enc, pixels, enc->target_width, enc->target_height, stride) < 0) {
+        fprintf(stderr, "[fwdisplay] JPEG encode failed\n");
+        return -1;
+    }
+#ifdef __APPLE__
+    acks_frame_sending(captured_at);
+#else
+    (void)captured_at;
+#endif
+    if (send_frame(sock, enc->out_buf, enc->out_size) < 0) return -1;
+    *bytes += enc->out_size;
+    return 1;
+}
+
+#ifdef __APPLE__
+
+/* ---------- sending only what has changed ---------- */
+
+typedef struct {
+    mux_socket_t sock;
+    encoder_t *enc;
+    double captured_at;
+    int started;
+} tiles_context_t;
+
+static int send_tiles_message(void *context, const uint8_t *message, size_t size) {
+    tiles_context_t *c = context;
+    if (!c->started) {
+        c->started = 1;
+        acks_frame_sending(c->captured_at);
+    }
+    /* The cursor can move in between */
+    pthread_mutex_lock(&s_send_lock);
+    int rc = mux_send_all(c->sock, message, size);
+    pthread_mutex_unlock(&s_send_lock);
+    return rc;
+}
+
+static int make_tiles_jpeg(void *context, const uint8_t *bgra, int width, int height, int stride,
+                           const uint8_t **out, size_t *out_size) {
+    encoder_t *enc = ((tiles_context_t *)context)->enc;
+    if (encoder_encode(enc, bgra, width, height, stride) < 0) return -1;
+    *out = enc->out_buf;
+    *out_size = enc->out_size;
+    return 0;
+}
+
+/* Returns 1 if it has sent something, 0 if nothing has changed and `force` is not set,
+ * or -1 if sending failed. Adds the size to `bytes`. */
+static int send_tiles(mux_socket_t sock, encoder_t *enc, const uint8_t *pixels, int stride,
+                      double now, double captured_at, int force, size_t *bytes, int *has_jpeg) {
+    tiles_context_t context = { sock, enc, captured_at, 0 };
+    lossless_output_t output = { send_tiles_message, make_tiles_jpeg, &context };
+    lossless_result_t result;
+    int sent = lossless_send(pixels, stride, now, force, &output, &result);
+    *bytes += result.bytes;
+    *has_jpeg = result.jpeg_tiles > 0;
+    return sent;
+}
+
+#endif /* __APPLE__ */
 
 /* ---------- main ---------- */
 
@@ -463,6 +539,7 @@ static void print_usage(const char *prog) {
 #endif
 #ifdef __APPLE__
         "  --no-virtual    Don't create virtual display, capture --monitor instead\n"
+        "  --jpeg          Always send whole pictures as JPEG, not just what has changed\n"
 #endif
         "\n"
 #ifdef __APPLE__
@@ -504,6 +581,7 @@ int main(int argc, char **argv) {
     const char *log_path = NULL;
 #ifdef __APPLE__
     int no_virtual = 0;
+    int only_jpeg = 0;
 #endif
 
     /* Parse arguments */
@@ -531,6 +609,8 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
         else if (strcmp(arg, "--no-virtual") == 0)
             no_virtual = 1;
+        else if (strcmp(arg, "--jpeg") == 0)
+            only_jpeg = 1;
 #endif
         else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage(argv[0]);
@@ -740,7 +820,8 @@ int main(int argc, char **argv) {
                                         ? ids[capture_display] : CGMainDisplayID();
             acks_reset();
             s_ipad_draws_cursor = 0;
-            touch_start(sock, display, on_ack, on_cursor_support, on_orientation);
+            s_ipad_takes_tiles = 0;
+            touch_start(sock, display, on_ack, on_features, on_orientation);
         }
 #endif
 
@@ -751,7 +832,10 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
         double last_send = time_now();
         double away_checked_at = 0;
+        int tiles_ready = 0;    /* whether the iPad has what lossless.c thinks it has */
+        int jpeg_count = 0;     /* since the last report */
 #endif
+        size_t sent_bytes = 0;  /* since the last report */
 
         while (g_running) {
 #ifdef __APPLE__
@@ -760,12 +844,15 @@ int main(int argc, char **argv) {
                     if (wait_while_away(sock) < 0) break;
                     capture_frame_t old;
                     capture_grab(&old);  /* skip the one from the locked screen */
+                    tiles_ready = 0;     /* the iPad has cleared its picture */
                     last_send = time_now();  /* give the first frame time to arrive */
                     /* Leave the break out of the statistics */
                     acks_take_stats();
                     cursor_stream_take_stats();
                     report_time = time_now();
                     reported_count = frame_count;
+                    sent_bytes = 0;
+                    jpeg_count = 0;
                 }
                 away_checked_at = time_now();
             }
@@ -778,6 +865,7 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "[fwdisplay] iPad turned to %s, changing the display to %dx%d\n",
                             portrait ? "portrait" : "landscape", width, height);
                     encoder_set_size(&enc, width, height);
+                    tiles_ready = 0;
                     if (resize_display(vdid, width, height, fps) < 0) {
                         fprintf(stderr, "[fwdisplay] ERROR: Failed to restart screen capture\n");
                         break;
@@ -790,9 +878,12 @@ int main(int argc, char **argv) {
              * that what gets captured afterwards is as fresh as possible. */
             double keepalive = last_send + KEEPALIVE_SEC;
             acks_wait_for_room(keepalive);
+            /* Exact pixels may have to follow even if nothing changes any more */
+            double due = tiles_ready ? fmin(keepalive, lossless_due()) : keepalive;
             int changed = 0;
-            while (g_running && (changed = capture_wait(0.1)) == 0 &&
-                   time_now() < keepalive &&
+            while (g_running &&
+                   (changed = capture_wait(fmax(0, fmin(0.1, due - time_now())))) == 0 &&
+                   time_now() < due &&
                    (!use_virtual || s_portrait == portrait)) {
                 /* keep waiting */
             }
@@ -815,20 +906,30 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            /* Encode to JPEG */
-            if (encoder_encode(&enc, frame.pixels, frame.width, frame.height,
-                               frame.stride) < 0) {
-                fprintf(stderr, "[fwdisplay] JPEG encode failed, retrying...\n");
-                usleep(100000);
-                continue;
-            }
-
-            /* Send frame */
+            int stride = 0;
+            const uint8_t *pixels = encoder_scale(&enc, &frame, &stride);
+            int sent;
 #ifdef __APPLE__
-            last_send = time_now();
-            acks_frame_sending(frame.captured_at);
+            double now = time_now();
+            if (s_ipad_takes_tiles && !only_jpeg) {
+                if (!tiles_ready && lossless_reset(width, height) < 0) {
+                    fprintf(stderr, "[fwdisplay] ERROR: Out of memory\n");
+                    break;
+                }
+                tiles_ready = 1;
+                int has_jpeg = 0;
+                sent = send_tiles(sock, &enc, pixels, stride, now, changed ? frame.captured_at : 0,
+                                  now >= keepalive, &sent_bytes, &has_jpeg);
+                if (sent == 0) continue;  /* nothing looks different */
+                jpeg_count += has_jpeg;
+            } else {
+                sent = send_jpeg(sock, &enc, pixels, stride, frame.captured_at, &sent_bytes);
+            }
+            last_send = now;
+#else
+            sent = send_jpeg(sock, &enc, pixels, stride, frame.captured_at, &sent_bytes);
 #endif
-            if (send_frame(sock, enc.out_buf, enc.out_size) < 0) {
+            if (sent < 0) {
                 fprintf(stderr, "[fwdisplay] Connection lost\n");
                 break;
             }
@@ -839,8 +940,11 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[fwdisplay] %llu frames | %.1f fps | %lu KB/frame",
                         (unsigned long long)frame_count,
                         (frame_count - reported_count) / elapsed,
-                        (unsigned long)(enc.out_size / 1024));
+                        (unsigned long)(sent_bytes / 1024 / (frame_count - reported_count)));
+                sent_bytes = 0;
 #ifdef __APPLE__
+                if (jpeg_count > 0) fprintf(stderr, " | %d with JPEG", jpeg_count);
+                jpeg_count = 0;
                 delay_stats_t d = acks_take_stats();
                 if (d.count > 0) {
                     fprintf(stderr, " | shown %.1f fps | delay %.0f ms (max %.0f), on iPad %.0f, decode %.0f",
@@ -891,5 +995,8 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "\n[fwdisplay] Shutting down.\n");
     encoder_cleanup(&enc);
+#ifdef __APPLE__
+    lossless_cleanup();
+#endif
     return 0;
 }

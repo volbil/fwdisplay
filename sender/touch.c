@@ -28,7 +28,6 @@
 #define MSG_TYPE_ORIENTATION 0x04
 #define MSG_SIZE        10
 
-#define FEATURE_CURSOR  0x01
 
 /* Presses that follow each other this closely are one double-click. A finger does not
  * hit the same spot twice as well as a mouse does. */
@@ -49,7 +48,7 @@ static volatile int s_running;
 static mux_socket_t s_sock;
 static CGDirectDisplayID s_display;
 static ack_fn s_on_ack;
-static cursor_support_fn s_on_cursor_support;
+static features_fn s_on_features;
 static orientation_fn s_on_orientation;
 static int s_mouse_down;
 static CGPoint s_mouse_pos;    /* where the last touch was */
@@ -207,7 +206,7 @@ static void *touch_thread(void *arg) {
         }
 
         if (buf[0] == MSG_TYPE_HELLO) {
-            if (buf[1] & FEATURE_CURSOR) s_on_cursor_support(s_sock, s_display);
+            s_on_features(s_sock, s_display, buf[1]);
             continue;
         }
         if (buf[0] == MSG_TYPE_ORIENTATION) {
@@ -234,12 +233,12 @@ static void *touch_thread(void *arg) {
 }
 
 void touch_start(mux_socket_t sock, CGDirectDisplayID display,
-                 ack_fn on_ack, cursor_support_fn on_cursor_support,
+                 ack_fn on_ack, features_fn on_features,
                  orientation_fn on_orientation) {
     s_sock = sock;
     s_display = display;
     s_on_ack = on_ack;
-    s_on_cursor_support = on_cursor_support;
+    s_on_features = on_features;
     s_on_orientation = on_orientation;
     s_mouse_down = 0;
     s_press_time = -DOUBLE_CLICK_SEC;

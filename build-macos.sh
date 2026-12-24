@@ -3,7 +3,7 @@
 # build-macos.sh -- Build fwdisplay-sender for macOS (native)
 #
 # Prerequisites:
-#   brew install jpeg-turbo
+#   brew install jpeg-turbo lz4
 #
 
 set -e

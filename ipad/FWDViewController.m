@@ -1,5 +1,5 @@
 #import "FWDViewController.h"
-#import "FWDFrameDecoder.h"
+#import "FWDPicture.h"
 #import "FWDSleepView.h"
 #import "FWDTCPServer.h"
 #import "FWDTouchInput.h"
@@ -253,10 +253,8 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
 // where it is now. Does nothing if there is no picture.
 - (void)coverPicture {
     if (self.cover) return;  // from another turn just before
-    CGImageRef frame = [self.decoder copyShownFrame];
-    if (!frame) return;
-    UIImageView *sharp = [[UIImageView alloc] initWithImage:[UIImage imageWithCGImage:frame]];
-    CGImageRelease(frame);
+    UIImageView *sharp = [self.picture copyShownPicture];
+    if (!sharp) return;
     sharp.frame = self.videoLayer.frame;
 
     UIImageView *cover = [[UIImageView alloc] initWithFrame:self.view.bounds];
@@ -264,7 +262,7 @@ static CGRect fillingRect(CGSize picture, CGSize screen) {
     [cover addSubview:sharp];
     // Blurring takes an iPad 2 some 40 ms. The turn does not wait for that: at first,
     // the sharp picture hides that the blurred one is missing.
-    [self.decoder blurShownFrame:^(CGImageRef image) {
+    [self.picture blurShownPicture:^(CGImageRef image) {
         UIImage *blurred = image ? [UIImage imageWithCGImage:image] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             cover.image = blurred;

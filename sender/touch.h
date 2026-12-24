@@ -19,7 +19,7 @@
  *   times: in units of 0.1 ms, only set once displayed
  *
  *   [1 byte: msg type 0x03][1 byte: features][8 bytes: 0]
- *   Sent once, right after connecting. features: bit 0=draws the cursor by itself
+ *   Sent once, right after connecting. features: see below
  *
  *   [1 byte: msg type 0x04][1 byte: orientation][8 bytes: 0]
  *   Sent after connecting and whenever it changes. orientation: 0=landscape, 1=portrait
@@ -41,8 +41,13 @@ enum {
  * the iPad measured. */
 typedef void (*ack_fn)(uint32_t index, int stage, double decode_sec, double ipad_sec);
 
-/* Called on the reader thread if the iPad app can draw the cursor by itself. */
-typedef void (*cursor_support_fn)(mux_socket_t sock, CGDirectDisplayID display);
+enum {
+    FEATURE_CURSOR = 1,  /* draws the cursor by itself */
+    FEATURE_TILES  = 2,  /* understands the messages in lossless.h */
+};
+
+/* Called on the reader thread when the iPad app says what it can do. */
+typedef void (*features_fn)(mux_socket_t sock, CGDirectDisplayID display, int features);
 
 /* Called on the reader thread when the iPad says how it is held. */
 typedef void (*orientation_fn)(int portrait);
@@ -51,7 +56,7 @@ typedef void (*orientation_fn)(int portrait);
  * display: the display being captured (for coordinate mapping).
  * sock: the TCP socket (shared with frame sender — reads are safe alongside writes). */
 void touch_start(mux_socket_t sock, CGDirectDisplayID display,
-                 ack_fn on_ack, cursor_support_fn on_cursor_support,
+                 ack_fn on_ack, features_fn on_features,
                  orientation_fn on_orientation);
 
 /* Stop the touch reader thread. Shuts the connection down in both directions. */

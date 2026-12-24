@@ -1,7 +1,7 @@
 #import <UIKit/UIKit.h>
 
 @class FWDCursor;
-@class FWDFrameDecoder;
+@class FWDPicture;
 @class FWDTCPServer;
 
 @interface FWDViewController : UIViewController
@@ -9,8 +9,8 @@
 // Weak reference to the server for sending touch events
 @property (nonatomic, weak) FWDTCPServer *server;
 
-// Weak reference to the decoder, for the picture that is shown during a turn
-@property (nonatomic, weak) FWDFrameDecoder *decoder;
+// Weak reference to the picture, which is shown blurred during a turn
+@property (nonatomic, weak) FWDPicture *picture;
 
 // Weak reference to the mouse cursor, to hide it while scrolling
 @property (nonatomic, weak) FWDCursor *cursor;

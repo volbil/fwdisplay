@@ -19,6 +19,17 @@
 //   type 0x03, the Mac is locked or its displays are off: [ 1 byte: 1 ]
 //     Repeated every second until the next frame.
 //
+// Sender → iPad, instead of frames if the iPad supports it. Each picture starts with
+// "begin" and ends with "show". Numbers are uint16 BE, in pixels.
+//   type 0x04, begin: [ width ][ height ][ 1 bit per tile of 32 x 32 pixels, row by row ]
+//     The bit is set if the tile changes. The other ones stay as they are.
+//   type 0x05, move: [ x ][ y ][ width ][ height ][ from x ][ from y ]
+//     The pixels come from the previous picture.
+//   type 0x06, pixels: [ x ][ y ][ width ][ height ][ LZ4 block: BGRA ]
+//   type 0x07, JPEG on top of the tiles: [ x ][ y ][ width ][ height ][ JPEG data ]
+//     It stays there until the next one. Without JPEG data: there is none any more.
+//   type 0x08, show: [ 1 byte: 1 ]
+//
 // iPad → Sender (touch events):
 //   [ 1 byte: msg type 0x01 ][ 1 byte: phase ][ 4 bytes: float BE x ][ 4 bytes: float BE y ]
 //
@@ -28,11 +39,12 @@
 //   stage: 0=frame received, 1=frame displayed, 2=cursor position displayed
 //   Frames and positions that a newer one replaced are never displayed.
 //   Times are in units of 0.1 ms and only set once displayed.
-//   Both are counted from 1 on each connection.
+//   Both are counted from 1 on each connection. A picture made of tiles counts as a frame.
 //
 // iPad → Sender (once, right after connecting):
 //   [ 1 byte: msg type 0x03 ][ 1 byte: features ][ 8 bytes: 0 ]
 //   features: bit 0=draws the cursor by itself; without it, it is part of the frames
+//             bit 1=understands the messages 0x04 to 0x08
 //
 // iPad → Sender (after connecting and whenever it changes):
 //   [ 1 byte: msg type 0x04 ][ 1 byte: orientation ][ 8 bytes: 0 ]
@@ -52,12 +64,15 @@ static const uint8_t kMsgTypeFrame          = 0x00;
 static const uint8_t kMsgTypeCursorPosition = 0x01;
 static const uint8_t kMsgTypeCursorImage    = 0x02;
 static const uint8_t kMsgTypeAsleep         = 0x03;
+static const uint8_t kMsgTypeBegin          = 0x04;  // up to kMsgTypeShow: see FWDPicture
+static const uint8_t kMsgTypeShow           = 0x08;
 // iPad → Sender
 static const uint8_t kMsgTypeTouch = 0x01;
 static const uint8_t kMsgTypeAck   = 0x02;
 static const uint8_t kMsgTypeHello = 0x03;
 static const uint8_t kMsgTypeOrientation = 0x04;
 static const uint8_t kFeatureCursor = 0x01;
+static const uint8_t kFeatureTiles  = 0x02;
 
 enum {
     FWDStageFrameReceived   = 0,
@@ -195,7 +210,9 @@ enum {
         int moreAcks = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_SENDMOREACKS, &moreAcks, sizeof(moreAcks));
 
-        uint8_t hello[kMessageSize] = { kMsgTypeHello, kFeatureCursor };
+        uint8_t hello[kMessageSize] = {
+            kMsgTypeHello, kFeatureCursor | (self.updateHandler ? kFeatureTiles : 0)
+        };
         [self sendMessage:[NSData dataWithBytes:hello length:sizeof(hello)]];
         dispatch_async(self.writeQueue, ^{
             [self sendCurrentOrientation];
@@ -268,6 +285,17 @@ enum {
                 FWDFrameHandler handler = self.frameHandler;
                 if (handler) {
                     handler(data, frameIndex);
+                }
+            } else if (type >= kMsgTypeBegin && type <= kMsgTypeShow) {
+                if (type == kMsgTypeShow) {
+                    [self setAsleep:NO];
+                    frameIndex++;
+                    [self sendStage:FWDStageFrameReceived index:frameIndex decodeTime:0 totalTime:0];
+                }
+                FWDUpdateHandler handler = self.updateHandler;
+                if (handler && !handler(type, data, frameIndex)) {
+                    NSLog(@"[FWDisplay] Broken picture, dropping connection");
+                    break;
                 }
             } else if (type == kMsgTypeCursorPosition) {
                 [self handleCursorPosition:data];
