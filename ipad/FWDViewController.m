@@ -26,6 +26,7 @@ enum {
     if (self) {
         _frameLayer = [CALayer layer];
         _cursorLayer = [CALayer layer];
+        _cursorLayer.zPosition = 2;  // FWDFrameDecoder uses 0 and 1 for the frames
         [_frameLayer addSublayer:_cursorLayer];
     }
     return self;

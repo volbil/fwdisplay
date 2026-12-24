@@ -299,7 +299,9 @@ static int start_capture(int display_index, int fps) {
         SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
         config.width = s_pixel_width;
         config.height = s_pixel_height;
-        config.minimumFrameInterval = CMTimeMake(1, fps);
+        /* A little less than the time between two refreshes: with exactly that, a
+         * frame that comes slightly early might be skipped */
+        config.minimumFrameInterval = CMTimeMakeWithSeconds(0.85 / fps, 1000000);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         config.showsCursor = NO;  /* we composite cursor ourselves */
         config.queueDepth = 3;

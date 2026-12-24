@@ -178,6 +178,12 @@ enum {
         int noDelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
 
+        // Confirm received data right away. By default iOS waits for up to 8 packets,
+        // while the other end sometimes sends only 2 before it waits for the
+        // confirmation: then the video stops for some 120 ms, until a timer runs out
+        int moreAcks = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_SENDMOREACKS, &moreAcks, sizeof(moreAcks));
+
         uint8_t hello[kMessageSize] = { kMsgTypeHello, kFeatureCursor };
         [self sendMessage:[NSData dataWithBytes:hello length:sizeof(hello)]];
 
