@@ -118,6 +118,12 @@ static const uint8_t kMsgTypeTouch = 0x01;
         NSLog(@"[FWDisplay] Client connected (fd=%d)", cfd);
         self.clientFd = cfd;
 
+        // Set read timeout so we detect dead connections (e.g. Mac sleep)
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
         // Read loop runs synchronously on readQueue; blocks until disconnect
         dispatch_sync(self.readQueue, ^{
             [self runReadLoopOnSocket:cfd];
