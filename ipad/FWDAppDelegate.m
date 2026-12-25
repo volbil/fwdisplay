@@ -4,17 +4,19 @@
 #import "FWDFrameDecoder.h"
 #import "FWDPicture.h"
 #import "FWDCursor.h"
+#import "FWDKeepAwake.h"
 
 @interface FWDAppDelegate ()
 @property (nonatomic, strong) FWDFrameDecoder *decoder;
 @property (nonatomic, strong) FWDPicture *picture;
 @property (nonatomic, strong) FWDCursor *cursor;
+@property (nonatomic, strong) FWDKeepAwake *keepAwake;
 @end
 
 @implementation FWDAppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
+    self.keepAwake = [[FWDKeepAwake alloc] init];
 
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     self.window.backgroundColor = [UIColor blackColor];
@@ -83,6 +85,13 @@
         });
     };
 
+    __weak FWDKeepAwake *keepAwake = self.keepAwake;
+    self.server.showingHandler = ^(BOOL showing) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            keepAwake.showing = showing;
+        });
+    };
+
     self.server.disconnectHandler = ^{
         [picture reset];
         [cursor reset];
@@ -98,7 +107,7 @@
 }
 
 - (void)applicationDidBecomeActive:(UIApplication *)application {
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
+    [self.keepAwake restart];
     [self.viewController reportOrientation];
 }
 

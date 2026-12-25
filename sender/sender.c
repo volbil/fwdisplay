@@ -290,10 +290,14 @@ static int resize_display(CGDirectDisplayID display, int width, int height, int 
         /* The picture will still be complete, just scaled */
         fprintf(stderr, "[fwdisplay] WARNING: The display did not change to %dx%d\n",
                 width, height);
-    } else if (capture_finish_resize(RESIZE_WAIT_SEC) == 0) {
-        fprintf(stderr, "[fwdisplay] Display changed in %.0f ms\n",
-                (time_now() - start) * 1e3);
-        return 0;
+    } else {
+        int finished = capture_finish_resize(RESIZE_WAIT_SEC) == 0;
+        vdisplay_save_place();
+        if (finished) {
+            fprintf(stderr, "[fwdisplay] Display changed in %.0f ms\n",
+                    (time_now() - start) * 1e3);
+            return 0;
+        }
     }
     if (capture_wait(0) == CAPTURE_STOPPED_BY_USER) return 0;  /* the caller will see it too */
 
@@ -572,6 +576,11 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __APPLE__
+    int helper_result;
+    if (vdisplay_run_helper(argc, argv, &helper_result)) return helper_result;
+#endif
+
     int monitor = -1;  /* -1 = auto (create virtual display on macOS) */
     int fps     = DEFAULT_FPS;
     int quality = JPEG_QUALITY;
@@ -756,6 +765,10 @@ int main(int argc, char **argv) {
         CGDirectDisplayID vdid = 0;
         int portrait = s_portrait;  /* what the display is set up for */
         if (use_virtual) {
+            /* In any other shape, macOS would forget where the display was placed. If the
+             * iPad is held differently now, the display is turned as soon as it streams. */
+            int placed = vdisplay_placed_portrait();
+            if (placed >= 0) portrait = placed;
             orient(portrait, &width, &height);
             encoder_set_size(&enc, width, height);
             vdid = vdisplay_create(width, height, fps);
@@ -854,6 +867,7 @@ int main(int argc, char **argv) {
                     sent_bytes = 0;
                     jpeg_count = 0;
                 }
+                if (use_virtual) vdisplay_note_shape();
                 away_checked_at = time_now();
             }
 

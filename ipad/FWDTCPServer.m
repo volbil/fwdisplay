@@ -93,6 +93,7 @@ enum {
 @implementation FWDTCPServer {
     BOOL _portrait;     // only used on writeQueue
     BOOL _asleep;       // only used on readQueue
+    BOOL _showing;      // only used on readQueue
 }
 
 - (instancetype)initWithPort:(uint16_t)port {
@@ -221,6 +222,7 @@ enum {
         // Read loop runs synchronously on readQueue; blocks until disconnect
         dispatch_sync(self.readQueue, ^{
             [self runReadLoopOnSocket:cfd];
+            [self setShowing:NO];
         });
 
         // Interrupt a send that is still waiting, then let the write queue
@@ -309,11 +311,21 @@ enum {
 }
 
 - (void)setAsleep:(BOOL)asleep {
+    [self setShowing:!asleep];
     if (asleep == _asleep) return;
     _asleep = asleep;
     FWDSleepHandler handler = self.sleepHandler;
     if (handler) {
         handler(asleep);
+    }
+}
+
+- (void)setShowing:(BOOL)showing {
+    if (showing == _showing) return;
+    _showing = showing;
+    FWDShowingHandler handler = self.showingHandler;
+    if (handler) {
+        handler(showing);
     }
 }
 

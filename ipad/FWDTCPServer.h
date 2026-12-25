@@ -21,6 +21,11 @@ typedef void (^FWDCursorMoveHandler)(CGPoint position, BOOL visible, uint32_t in
 // with NO when the first frame after that arrives. A lost connection does not change it.
 typedef void (^FWDSleepHandler)(BOOL asleep);
 
+// Called on a background queue with YES when the first frame arrives, and with NO when no
+// more can be expected: the Mac is locked or asleep, or the connection is lost. A new
+// connection alone does not change it.
+typedef void (^FWDShowingHandler)(BOOL showing);
+
 // Called on a background queue when the client disconnects.
 typedef void (^FWDDisconnectHandler)(void);
 
@@ -31,6 +36,7 @@ typedef void (^FWDDisconnectHandler)(void);
 @property (nonatomic, copy) FWDCursorImageHandler cursorImageHandler;
 @property (nonatomic, copy) FWDCursorMoveHandler cursorMoveHandler;
 @property (nonatomic, copy) FWDSleepHandler sleepHandler;
+@property (nonatomic, copy) FWDShowingHandler showingHandler;
 @property (nonatomic, copy) FWDDisconnectHandler disconnectHandler;
 
 - (instancetype)initWithPort:(uint16_t)port;
