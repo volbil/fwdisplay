@@ -12,18 +12,22 @@ ifeq ($(UNAME),Darwin)
     CFLAGS  = -O2 -Wall -Wextra
     OBJCFLAGS = -O2 -Wall -fobjc-arc
     LDFLAGS = -framework CoreGraphics -framework ApplicationServices -framework Foundation -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo
+    # Both libraries are built into the program, so it runs without Homebrew.
+    # If there is no static library, the shared one is used.
+    static_lib = $(firstword $(wildcard $(addsuffix /lib$(1).a, \
+        $(shell pkg-config --variable=libdir lib$(1) 2>/dev/null) \
+        /opt/homebrew/lib /usr/local/lib)))
+    LIB_PATHS = -L/opt/homebrew/lib -L/usr/local/lib
     JPEG_CFLAGS  := $(shell pkg-config --cflags libturbojpeg 2>/dev/null)
-    JPEG_LDFLAGS := $(shell pkg-config --libs libturbojpeg 2>/dev/null)
+    JPEG_LDFLAGS := $(or $(call static_lib,turbojpeg),$(shell pkg-config --libs libturbojpeg 2>/dev/null),$(LIB_PATHS) -lturbojpeg)
+    LZ4_CFLAGS   := $(shell pkg-config --cflags liblz4 2>/dev/null)
+    LZ4_LDFLAGS  := $(or $(call static_lib,lz4),$(shell pkg-config --libs liblz4 2>/dev/null),$(LIB_PATHS) -llz4)
     # Fallback if pkg-config fails (Homebrew default)
-    ifeq ($(JPEG_LDFLAGS),)
-        JPEG_CFLAGS  = -I/opt/homebrew/include -I/usr/local/include
-        JPEG_LDFLAGS = -L/opt/homebrew/lib -L/usr/local/lib -lturbojpeg
+    ifeq ($(JPEG_CFLAGS),)
+        JPEG_CFLAGS = -I/opt/homebrew/include -I/usr/local/include
     endif
-    LZ4_CFLAGS  := $(shell pkg-config --cflags liblz4 2>/dev/null)
-    LZ4_LDFLAGS := $(shell pkg-config --libs liblz4 2>/dev/null)
-    ifeq ($(LZ4_LDFLAGS),)
-        LZ4_CFLAGS  = -I/opt/homebrew/include -I/usr/local/include
-        LZ4_LDFLAGS = -L/opt/homebrew/lib -L/usr/local/lib -llz4
+    ifeq ($(LZ4_CFLAGS),)
+        LZ4_CFLAGS = -I/opt/homebrew/include -I/usr/local/include
     endif
 else ifeq ($(UNAME),Linux)
     PLATFORM_SRC = capture_linux.c
